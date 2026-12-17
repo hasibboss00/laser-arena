@@ -6,13 +6,29 @@ capability check and a Normal Mode fallback everywhere else.
 
 ## Status
 
-- **Phase 1 — Foundation (current):** React + TypeScript + Vite frontend,
+- **Phase 1 — Foundation (done, live):** React + TypeScript + Vite frontend,
   Three.js / React Three Fiber hero scene, Zustand guest profile + settings
   (persisted on-device), device capability detection (WebGL, touch, camera
   API, WebXR immersive-ar), Express + Socket.IO backend with `/health`.
-- **Phase 2 — Normal gameplay:** FPS arena, desktop + mobile controls, weapon,
-  enemy AI, health, scoring, match flow.
-- **Phase 3 — Multiplayer:** rooms, codes, teams, server-authoritative combat.
+- **Phase 2 — Single + Arena gameplay (done):**
+  - **Single Mode (camera):** the player stays in place, the rear camera is
+    the live background (never recorded/uploaded), enemies spawn at random
+    directions/distances and advance/shoot, aim by turning the phone
+    (DeviceOrientation when available) with drag-to-aim always available,
+    hold FIRE to shoot. Honest camera-based play — not WebXR surface
+    tracking, no plane detection claimed. Camera denied/unavailable offers a
+    one-tap Arena Practice fallback.
+  - **Arena Practice (no camera):** first-person 28×28 m arena with cover and
+    collision, desktop WASD + pointer-lock mouse and mobile joystick /
+    drag-aim / FIRE controls, 5 AI opponents that move, strafe and shoot back.
+  - Shared combat: laser blaster with tracers, recoil, reload, synthesized
+    audio, health/score/timer HUD, 3:00 match — reach 1000 points to win
+    (hit +10, elimination +100) — results screen and real stats recorded once
+    to the guest profile.
+- **Phase 3 — Multiplayer (next):** 1 VS 1, 2 VS 2 and 4 VS 4 online rooms
+  with codes, teams and server-authoritative combat. Mode select already
+  shows the three sizes with an honest "rooms opening next" state and live
+  server status — no fake matches or players.
 - **Phase 4 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).

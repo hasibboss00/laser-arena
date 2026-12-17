@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { useGameStore } from '../stores/useGameStore';
+import { useGameStore, type GameMode } from '../stores/useGameStore';
 import { detectCapabilities, type DeviceCapabilities } from '../services/capabilities';
+import { checkServer, type ServerStatus } from '../services/serverStatus';
 
 function Row({ label, value, ok }: { label: string; value: string; ok: boolean }) {
   return (
@@ -11,11 +12,39 @@ function Row({ label, value, ok }: { label: string; value: string; ok: boolean }
   );
 }
 
+const MODES: { mode: GameMode; line: string; title: string; detail: string; accent: string }[] = [
+  {
+    mode: 'single',
+    line: 'CAMERA · STAY IN PLACE',
+    title: 'SINGLE MODE',
+    detail:
+      'Rear camera on. Enemies spawn around you from random directions and come at you. Turn the phone to aim, tap FIRE to shoot. Reach 1000 points in 3:00 to win.',
+    accent: '#22d3ee',
+  },
+  {
+    mode: 'arena',
+    line: '3D ARENA · NO CAMERA',
+    title: 'ARENA PRACTICE',
+    detail:
+      'First-person arena against 5 AI opponents. Joystick + drag-aim on phones, WASD + mouse on desktop. Same 1000-point target.',
+    accent: '#38bdf8',
+  },
+  {
+    mode: 'multiplayer',
+    line: 'ONLINE TEAMS',
+    title: 'MULTIPLAYER',
+    detail: 'Real rooms with real players. Pick your team size below.',
+    accent: '#f97316',
+  },
+];
+
 export default function PlayPage() {
   const mode = useGameStore((s) => s.mode);
   const setMode = useGameStore((s) => s.setMode);
   const setPage = useGameStore((s) => s.setPage);
   const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
+  const [teamSize, setTeamSize] = useState<1 | 2 | 4>(2);
+  const [server, setServer] = useState<ServerStatus>({ state: 'checking' });
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
@@ -23,62 +52,89 @@ export default function PlayPage() {
     detectCapabilities().then((result) => {
       if (alive) setCaps(result);
     });
+    checkServer().then((status) => {
+      if (alive) setServer(status);
+    });
     return () => {
       alive = false;
     };
   }, []);
 
-  const arReady = Boolean(caps?.webxrAr && caps?.cameraApi);
+  function enter() {
+    if (mode === 'single') {
+      setPage('camera');
+    } else if (mode === 'arena') {
+      setPage('game');
+    } else {
+      setNotice(
+        `Online ${teamSize} VS ${teamSize} rooms are opening next. The server is ${
+          server.state === 'online' ? 'online and ready' : 'waking up'
+        } — Single Mode and Arena Practice are playable right now, with no fake players.`,
+      );
+    }
+  }
 
   return (
     <main className="mx-auto w-full max-w-5xl px-4 pb-10 sm:px-6">
       <h1 className="mt-8 text-3xl font-black tracking-wide sm:text-4xl">SELECT MODE</h1>
       <p className="mt-2 text-sm text-arena-muted">
-        Your device is checked first. Nothing is promised that this browser cannot actually do.
+        Single Mode keeps you in one place with the camera on. Nothing is promised that this
+        browser cannot actually do.
       </p>
 
-      <div className="mt-6 grid gap-4 md:grid-cols-2">
-        <button
-          type="button"
-          onClick={() => {
-            setMode('normal');
-            setNotice('');
-          }}
-          className={`clip-tag border bg-arena-panel p-6 text-left transition ${
-            mode === 'normal' ? 'border-arena-cyan' : 'border-arena-line hover:border-arena-muted'
-          }`}
-        >
-          <p className="text-[10px] font-bold tracking-mega text-arena-cyan">3D ARENA · AI OPPONENTS</p>
-          <p className="mt-2 text-2xl font-extrabold">NORMAL MODE</p>
-          <p className="mt-2 text-sm leading-relaxed text-arena-muted">
-            WASD + mouse on desktop. Joystick, aim area and fire button on touch screens.
-          </p>
-          <p className="mt-4 text-[12px] font-bold tracking-[0.2em]">
-            {caps ? (caps.webgl ? 'READY ON THIS DEVICE' : 'WEBGL NOT AVAILABLE') : 'CHECKING DEVICE…'}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setMode('ar');
-            setNotice('');
-          }}
-          className={`clip-tag border bg-arena-panel p-6 text-left transition ${
-            mode === 'ar' ? 'border-arena-warn' : 'border-arena-line hover:border-arena-muted'
-          }`}
-        >
-          <p className="text-[10px] font-bold tracking-mega text-arena-warn">CAMERA · REAL WORLD</p>
-          <p className="mt-2 text-2xl font-extrabold">AR MODE</p>
-          <p className="mt-2 text-sm leading-relaxed text-arena-muted">
-            WebXR surface tracking on supported Android devices. Camera-based fallback where true
-            AR tracking is unavailable.
-          </p>
-          <p className="mt-4 text-[12px] font-bold tracking-[0.2em]">
-            {caps ? (arReady ? 'AR SUPPORTED ON THIS DEVICE' : 'AR IS NOT AVAILABLE ON THIS DEVICE') : 'CHECKING DEVICE…'}
-          </p>
-        </button>
+      <div className="mt-6 grid gap-4 md:grid-cols-3">
+        {MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            onClick={() => {
+              setMode(m.mode);
+              setNotice('');
+            }}
+            className={`clip-tag border bg-arena-panel p-5 text-left transition ${
+              mode === m.mode ? 'border-arena-cyan' : 'border-arena-line hover:border-arena-muted'
+            }`}
+          >
+            <p className="text-[10px] font-bold tracking-mega" style={{ color: m.accent }}>{m.line}</p>
+            <p className="mt-2 text-xl font-extrabold">{m.title}</p>
+            <p className="mt-2 text-sm leading-relaxed text-arena-muted">{m.detail}</p>
+            <p className="mt-4 text-[12px] font-bold tracking-[0.2em]">
+              {m.mode === 'single' && (caps ? (caps.cameraApi ? 'CAMERA AVAILABLE' : 'NO CAMERA — ARENA FALLBACK') : 'CHECKING DEVICE…')}
+              {m.mode === 'arena' && (caps ? (caps.webgl ? 'READY ON THIS DEVICE' : 'WEBGL NOT AVAILABLE') : 'CHECKING DEVICE…')}
+              {m.mode === 'multiplayer' && 'ROOMS OPENING NEXT'}
+            </p>
+          </button>
+        ))}
       </div>
+
+      {mode === 'multiplayer' && (
+        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team size">
+          <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">TEAM SIZE</h2>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            {([1, 2, 4] as const).map((size) => (
+              <button
+                key={size}
+                type="button"
+                onClick={() => setTeamSize(size)}
+                className={`py-4 text-sm font-black tracking-[0.18em] ${
+                  teamSize === size
+                    ? 'bg-arena-warn text-black'
+                    : 'border border-arena-line text-arena-muted'
+                }`}
+              >
+                {size} VS {size}
+              </button>
+            ))}
+          </div>
+          <p className="mt-3 flex items-center gap-2 text-sm text-arena-muted">
+            <span className={`h-2 w-2 rounded-full ${server.state === 'online' ? 'pulse-dot bg-emerald-400' : 'bg-arena-warn'}`} />
+            {server.state === 'checking' && 'Checking multiplayer server…'}
+            {server.state === 'online' && `Server online · ${server.playersOnline} connected · rooms opening next`}
+            {server.state === 'offline' && 'Server waking up (free hosting sleeps when idle) · rooms opening next'}
+            {server.state === 'not-configured' && 'Server not connected in this build · rooms opening next'}
+          </p>
+        </section>
+      )}
 
       <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Device check">
         <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">DEVICE CHECK</h2>
@@ -88,49 +144,38 @@ export default function PlayPage() {
             <Row label="3D rendering (WebGL)" value={caps.webgl ? 'Available' : 'Unavailable'} ok={caps.webgl} />
             <Row label="Touch controls" value={caps.touch ? 'Available' : 'Keyboard + mouse'} ok />
             <Row label="Camera access (API)" value={caps.cameraApi ? 'Available' : 'Unavailable'} ok={caps.cameraApi} />
-            <Row label="WebXR immersive AR" value={caps.webxrAr ? 'Supported' : 'Not supported'} ok={Boolean(caps.webxrAr)} />
+            <Row
+              label="Tracked AR (WebXR)"
+              value={caps.webxrAr ? 'Supported' : 'Not on this device — camera mode used'}
+              ok={Boolean(caps.webxrAr)}
+            />
           </div>
         ) : (
           <p className="mt-3 text-sm text-arena-muted">Checking this device…</p>
         )}
       </section>
 
-      {mode === 'ar' && caps && !arReady && (
-        <div className="mt-4 border border-arena-warn/60 bg-arena-panel p-5">
-          <p className="font-extrabold tracking-wide text-arena-warn">AR IS NOT AVAILABLE ON THIS DEVICE</p>
-          <p className="mt-1 text-sm text-arena-muted">
-            This browser cannot run tracked AR here. Normal Mode runs fully without a camera.
-          </p>
-          <button
-            type="button"
-            onClick={() => setMode('normal')}
-            className="clip-tag mt-4 bg-arena-cyan px-6 py-3 text-[12px] font-black tracking-[0.2em] text-black"
-          >
-            SWITCH TO NORMAL MODE
-          </button>
-        </div>
-      )}
-
       <button
         type="button"
-        onClick={() =>
-          setNotice(
-            mode === 'normal'
-              ? 'Arena combat is the next build phase. Your mode and device check are saved.'
-              : arReady
-                ? 'AR placement is a later build phase. Your device passed the AR check.'
-                : 'AR IS NOT AVAILABLE ON THIS DEVICE',
-          )
-        }
+        onClick={enter}
         className="clip-tag mt-6 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black transition hover:bg-cyan-300 sm:w-auto sm:px-12"
       >
-        {mode === 'normal' ? 'ENTER NORMAL MODE' : 'ENTER AR MODE'}
+        {mode === 'single' && 'ENTER SINGLE MODE'}
+        {mode === 'arena' && 'ENTER ARENA PRACTICE'}
+        {mode === 'multiplayer' && `PLAY ${teamSize} VS ${teamSize}`}
       </button>
       {notice && (
         <p className="mt-4 border border-arena-line bg-arena-panel p-4 text-sm text-arena-muted" role="status">
           {notice}{' '}
-          <button type="button" className="font-bold text-arena-cyan" onClick={() => setPage('settings')}>
-            Adjust graphics in Settings
+          <button
+            type="button"
+            className="font-bold text-arena-cyan"
+            onClick={() => {
+              setMode('single');
+              setNotice('');
+            }}
+          >
+            Play Single Mode now
           </button>
         </p>
       )}

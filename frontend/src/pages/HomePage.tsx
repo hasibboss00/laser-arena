@@ -75,8 +75,8 @@ export default function HomePage() {
             ARENA
           </h1>
           <p className="rise mt-3 max-w-md text-sm leading-relaxed text-arena-muted sm:text-base">
-            First-person laser tag in your browser. Train in the arena, or turn the real world into
-            the battlefield where AR is supported.
+            Laser tag in your browser. Stay where you are, turn your camera on, and shoot the
+            enemies coming at you — or train in the 3D arena.
           </p>
           <div className="rise mt-6 flex flex-wrap items-center gap-3">
             <button
@@ -101,19 +101,26 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section className="mt-4 grid gap-4 md:grid-cols-2" aria-label="Game modes">
+      <section className="mt-4 grid gap-4 md:grid-cols-3" aria-label="Game modes">
         <ModeCard
-          mode="normal"
-          title="NORMAL MODE"
-          line="3D ARENA"
-          detail="Full first-person arena combat. Move, aim and eliminate AI opponents — no camera needed, works on any modern phone or desktop."
+          mode="single"
+          title="SINGLE MODE"
+          line="CAMERA · STAY IN PLACE"
+          detail="Your rear camera turns on and enemies spawn around you from random directions. Turn the phone to aim, tap FIRE to eliminate them. No walking needed."
           accent="#22d3ee"
         />
         <ModeCard
-          mode="ar"
-          title="AR MODE"
-          line="REAL WORLD"
-          detail="Place virtual targets in your real surroundings. Uses WebXR where the device supports it, with an honest check before you start."
+          mode="arena"
+          title="ARENA PRACTICE"
+          line="3D ARENA · NO CAMERA"
+          detail="Full first-person arena combat against AI opponents. Joystick and drag-aim on phones, WASD and mouse on desktop."
+          accent="#38bdf8"
+        />
+        <ModeCard
+          mode="multiplayer"
+          title="MULTIPLAYER"
+          line="1 VS 1 · 2 VS 2 · 4 VS 4"
+          detail="Team matches with real players through online rooms. Rooms are opening next — no fake players, ever."
           accent="#f97316"
         />
       </section>

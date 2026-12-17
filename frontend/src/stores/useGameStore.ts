@@ -1,8 +1,16 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings';
-export type GameMode = 'normal' | 'ar';
+export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings' | 'game' | 'camera';
+
+export interface MatchResult {
+  eliminations: number;
+  shots: number;
+  hits: number;
+  xp: number;
+  won: boolean;
+}
+export type GameMode = 'single' | 'arena' | 'multiplayer';
 export type Quality = 'low' | 'medium' | 'high';
 
 export interface PlayerStats {
@@ -36,6 +44,7 @@ interface GameState {
   setMuted: (muted: boolean) => void;
   setSensitivity: (value: number) => void;
   resetProfile: () => void;
+  recordMatch: (result: MatchResult) => void;
 }
 
 const emptyStats: PlayerStats = {
@@ -64,7 +73,7 @@ export const useGameStore = create<GameState>()(
   persist(
     (set) => ({
       page: 'home',
-      mode: 'normal',
+      mode: 'single',
       username: guestName(),
       avatarColor: '#22d3ee',
       quality: defaultQuality(),
@@ -83,9 +92,29 @@ export const useGameStore = create<GameState>()(
       setMuted: (muted) => set({ muted }),
       setSensitivity: (sensitivity) => set({ sensitivity }),
       resetProfile: () => set({ username: guestName(), stats: emptyStats }),
+      recordMatch: (result) =>
+        set((state) => ({
+          stats: {
+            matches: state.stats.matches + 1,
+            wins: state.stats.wins + (result.won ? 1 : 0),
+            losses: state.stats.losses + (result.won ? 0 : 1),
+            eliminations: state.stats.eliminations + result.eliminations,
+            shots: state.stats.shots + result.shots,
+            hits: state.stats.hits + result.hits,
+            xp: state.stats.xp + result.xp,
+          },
+        })),
     }),
     {
       name: 'laser-arena-profile',
+      version: 1,
+      migrate: (persisted) => {
+        const state = persisted as { mode?: string } | undefined;
+        if (state && state.mode !== 'single' && state.mode !== 'arena' && state.mode !== 'multiplayer') {
+          state.mode = 'single';
+        }
+        return state as never;
+      },
       partialize: (state) => ({
         mode: state.mode,
         username: state.username,
