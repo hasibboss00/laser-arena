@@ -38,19 +38,25 @@ export class GameAudio {
     }
   }
 
-  private sfxGain(scale = 1): GainNode | null {
+  private sfxGain(scale = 1, pan = 0): GainNode | null {
     if (!this.ctx || !this.master) return null;
     this.applyVolume();
     const s = useGameStore.getState();
     const g = this.ctx.createGain();
     g.gain.value = (s.sfxVolume / 100) * scale;
-    g.connect(this.master);
+    if (pan !== 0 && typeof this.ctx.createStereoPanner === 'function') {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      g.connect(panner).connect(this.master);
+    } else {
+      g.connect(this.master);
+    }
     return g;
   }
 
-  private sweep(from: number, to: number, dur: number, type: OscillatorType, vol: number) {
+  private sweep(from: number, to: number, dur: number, type: OscillatorType, vol: number, pan = 0) {
     if (!this.ctx) return;
-    const out = this.sfxGain(vol);
+    const out = this.sfxGain(vol, pan);
     if (!out) return;
     const t = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -65,9 +71,9 @@ export class GameAudio {
     osc.stop(t + dur + 0.02);
   }
 
-  private tone(freq: number, dur: number, type: OscillatorType, vol: number, delay = 0) {
+  private tone(freq: number, dur: number, type: OscillatorType, vol: number, delay = 0, pan = 0) {
     if (!this.ctx) return;
-    const out = this.sfxGain(vol);
+    const out = this.sfxGain(vol, pan);
     if (!out) return;
     const t = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();
@@ -82,7 +88,15 @@ export class GameAudio {
   }
 
   shoot() { this.sweep(920, 210, 0.14, 'square', 0.16); }
-  enemyShoot() { this.sweep(540, 170, 0.13, 'sawtooth', 0.07); }
+  enemyShoot(pan = 0) { this.sweep(540, 170, 0.13, 'sawtooth', 0.07, pan); }
+  rapidShoot() { this.sweep(1250, 420, 0.08, 'square', 0.11); }
+  /** Short directional cue: an enemy entered / is moving on that side. */
+  warning(pan = 0) { this.tone(880, 0.09, 'sine', 0.14, 0, pan); this.tone(880, 0.09, 'sine', 0.1, 0.14, pan); }
+  footstep(pan = 0) { this.sweep(140, 70, 0.07, 'sine', 0.1, pan); }
+  droneEnter(pan = 0) { this.sweep(300, 720, 0.5, 'sawtooth', 0.06, pan); }
+  droneCharge(pan = 0) { this.sweep(500, 1500, 0.8, 'sine', 0.13, pan); }
+  droneShoot(pan = 0) { this.sweep(980, 300, 0.11, 'sawtooth', 0.09, pan); }
+  place() { this.tone(520, 0.08, 'triangle', 0.16); this.tone(780, 0.12, 'triangle', 0.16, 0.08); }
   hit() { this.tone(1320, 0.07, 'sine', 0.18); }
   elimination() { this.tone(660, 0.12, 'triangle', 0.22); this.tone(990, 0.18, 'triangle', 0.22, 0.09); }
   hurt() { this.sweep(180, 70, 0.16, 'sine', 0.3); }

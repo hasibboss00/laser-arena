@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { useGameStore } from '../stores/useGameStore';
 import { GameAudio } from './audio';
+import { DIFFICULTY, ROLES, WEAPONS, angleDiff, panFor, type EnemyRole } from './tactical';
+import type { WeaponId } from '../stores/useGameStore';
 
 const ARENA_HALF = 14;
 const PLAYER_RADIUS = 0.42;
 const EYE = 1.62;
 const MATCH_SECONDS = 180;
 const WIN_SCORE = 1000;
-const MAG = 12;
 const ENEMY_COUNT = 5;
 
 interface Collider { minX: number; maxX: number; minZ: number; maxZ: number; top: number }
@@ -43,6 +44,11 @@ type Phase = 'ready' | 'playing' | 'paused' | 'ended';
 export interface Enemy {
   id: number;
   group: THREE.Group;
+  /** Inner body group: crouch/lean/flinch are applied here, hitbox stays put. */
+  body: THREE.Group;
+  legL: THREE.Group;
+  legR: THREE.Group;
+  armL: THREE.Mesh;
   hitbox: THREE.Mesh;
   torsoMat: THREE.MeshStandardMaterial;
   coreMat: THREE.MeshStandardMaterial;
@@ -57,10 +63,32 @@ export interface Enemy {
   speed: number;
 }
 
+type ArenaState = 'seek' | 'cover' | 'peek' | 'burst' | 'return' | 'flank' | 'retreat';
+interface ArenaEnemy extends Enemy {
+  role: EnemyRole;
+  state: ArenaState;
+  target: THREE.Vector3;
+  waypoint: THREE.Vector3 | null;
+  spotKey: string;
+  peekSpot: THREE.Vector3;
+  stateUntil: number;
+  burstLeft: number;
+  nextShotAt: number;
+  awareAt: number;
+  crouch: number;
+  walkPhase: number;
+  moving: boolean;
+  flankAt: number;
+  retreated: boolean;
+}
+
 interface Hud {
   health: number;
   ammo: number;
+  ammoMax: number;
+  weapon: string;
   reloading: boolean;
+  indicators: { diff: number }[];
   score: number;
   eliminations: number;
   deaths: number;
@@ -210,57 +238,64 @@ function buildArena(scene: THREE.Scene, shadows: boolean): THREE.Mesh[] {
 
 export function buildEnemy(id: number, shadows: boolean): Enemy {
   const group = new THREE.Group();
+  const body = new THREE.Group();
+  group.add(body);
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x232b36, metalness: 0.75, roughness: 0.35, emissive: 0x000000 });
   const darkMat = new THREE.MeshStandardMaterial({ color: 0x12181f, metalness: 0.7, roughness: 0.45 });
   const coreMat = new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0xc2410c, emissiveIntensity: 2.2 });
   const eyeMat = new THREE.MeshStandardMaterial({ color: 0xff2222, emissive: 0x991b1b, emissiveIntensity: 2 });
 
   const legGeo = new THREE.BoxGeometry(0.2, 0.75, 0.24);
+  const legs: THREE.Group[] = [];
   for (const sx of [-0.16, 0.16]) {
+    const hip = new THREE.Group();
+    hip.position.set(sx, 0.76, 0);
     const leg = new THREE.Mesh(legGeo, darkMat);
-    leg.position.set(sx, 0.38, 0);
+    leg.position.y = -0.38;
     leg.castShadow = shadows;
-    group.add(leg);
+    hip.add(leg);
+    body.add(hip);
+    legs.push(hip);
   }
   const torso = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.36), bodyMat);
   torso.position.y = 1.12;
   torso.castShadow = shadows;
-  group.add(torso);
+  body.add(torso);
   const core = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), coreMat);
   core.position.set(0, 1.18, 0.2);
-  group.add(core);
+  body.add(core);
   const shoulderGeo = new THREE.BoxGeometry(0.24, 0.24, 0.3);
   for (const sx of [-0.44, 0.44]) {
     const sh = new THREE.Mesh(shoulderGeo, darkMat);
     sh.position.set(sx, 1.38, 0);
-    group.add(sh);
+    body.add(sh);
   }
   const armGeo = new THREE.BoxGeometry(0.16, 0.55, 0.18);
   const armL = new THREE.Mesh(armGeo, darkMat);
   armL.position.set(-0.44, 1.0, 0.08);
   armL.rotation.x = -0.7;
-  group.add(armL);
+  body.add(armL);
   const armR = new THREE.Mesh(armGeo, darkMat);
   armR.position.set(0.44, 1.0, 0.12);
   armR.rotation.x = -1.15;
-  group.add(armR);
+  body.add(armR);
   const gun = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.14, 0.62), darkMat);
   gun.position.set(0.44, 1.22, 0.42);
-  group.add(gun);
+  body.add(gun);
   const gunTip = new THREE.Mesh(
     new THREE.CylinderGeometry(0.035, 0.045, 0.12, 10),
     new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0x9a3412, emissiveIntensity: 1.6 }),
   );
   gunTip.rotation.x = Math.PI / 2;
   gunTip.position.set(0.44, 1.22, 0.76);
-  group.add(gunTip);
+  body.add(gunTip);
   const head = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.36, 0.36), bodyMat);
   head.position.y = 1.72;
   head.castShadow = shadows;
-  group.add(head);
+  body.add(head);
   const visor = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.07, 0.03), eyeMat);
   visor.position.set(0, 1.76, 0.19);
-  group.add(visor);
+  body.add(visor);
 
   const hitbox = new THREE.Mesh(
     new THREE.BoxGeometry(0.95, 1.95, 0.7),
@@ -271,7 +306,7 @@ export function buildEnemy(id: number, shadows: boolean): Enemy {
   group.add(hitbox);
 
   return {
-    id, group, hitbox, torsoMat: bodyMat, coreMat,
+    id, group, body, legL: legs[0], legR: legs[1], armL, hitbox, torsoMat: bodyMat, coreMat,
     hp: 100, alive: true, respawnAt: 0, deathAt: 0,
     shootCd: 1 + Math.random(), strafeDir: Math.random() < 0.5 ? -1 : 1,
     strafeTimer: 1 + Math.random() * 2, flashUntil: 0,
@@ -279,7 +314,7 @@ export function buildEnemy(id: number, shadows: boolean): Enemy {
   };
 }
 
-export function buildViewmodel(): { group: THREE.Group; tip: THREE.Object3D; flash: THREE.Mesh } {
+export function buildViewmodel(): { group: THREE.Group; tip: THREE.Object3D; flash: THREE.Mesh; glowMat: THREE.MeshStandardMaterial } {
   const group = new THREE.Group();
   const body = new THREE.MeshStandardMaterial({ color: 0x161c24, metalness: 0.85, roughness: 0.32 });
   const dark = new THREE.MeshStandardMaterial({ color: 0x0d1117, metalness: 0.8, roughness: 0.4 });
@@ -315,7 +350,7 @@ export function buildViewmodel(): { group: THREE.Group; tip: THREE.Object3D; fla
   flash.visible = false;
   group.add(flash);
   group.position.set(0.24, -0.22, -0.5);
-  return { group, tip, flash };
+  return { group, tip, flash, glowMat: glow };
 }
 
 export default function ArenaGame() {
@@ -324,13 +359,14 @@ export default function ArenaGame() {
   const containerRef = useRef<HTMLDivElement>(null);
   const [phase, setPhaseState] = useState<Phase>('ready');
   const [hud, setHud] = useState<Hud>({
-    health: 100, ammo: MAG, reloading: false, score: 0,
-    eliminations: 0, deaths: 0, timeLeft: MATCH_SECONDS, shield: false,
+    health: 100, ammo: 12, ammoMax: 12, weapon: 'PULSE RIFLE', reloading: false, indicators: [],
+    score: 0, eliminations: 0, deaths: 0, timeLeft: MATCH_SECONDS, shield: false,
   });
   const [results, setResults] = useState<Results | null>(null);
   const [hitMark, setHitMark] = useState(0);
   const [feed, setFeed] = useState('');
   const [damageFlash, setDamageFlash] = useState(0);
+  const [damageDir, setDamageDir] = useState<{ diff: number; at: number } | null>(null);
   const [isTouch] = useState(
     () => typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window),
   );
@@ -350,6 +386,7 @@ export default function ArenaGame() {
     setFiring: (v: boolean) => void;
     reload: () => void;
     setSprint: (v: boolean) => void;
+    switchWeapon: () => void;
   } | null>(null);
 
   const setPhase = useCallback((p: Phase) => {
@@ -372,6 +409,7 @@ export default function ArenaGame() {
     if (!container) return;
     const store = useGameStore.getState();
     const quality = store.quality;
+    const diff = DIFFICULTY[store.difficulty];
     const shadows = quality !== 'low';
     const audio = new GameAudio();
     const colliders = collidersFromCovers();
@@ -406,14 +444,24 @@ export default function ArenaGame() {
     scene.add(cyanLight);
 
     const blockers = buildArena(scene, shadows);
-    const enemies: Enemy[] = [];
+    const enemies: ArenaEnemy[] = [];
     for (let i = 0; i < ENEMY_COUNT; i++) {
-      const e = buildEnemy(i, shadows);
-      scene.add(e.group);
-      enemies.push(e);
+      const base = buildEnemy(i, shadows);
+      scene.add(base.group);
+      enemies.push({
+        ...base, role: ROLES[i], state: 'seek',
+        target: new THREE.Vector3(), waypoint: null, spotKey: '',
+        peekSpot: new THREE.Vector3(), stateUntil: 0, burstLeft: 0,
+        nextShotAt: 0, awareAt: 0, crouch: 0, walkPhase: Math.random() * 6,
+        moving: false, flankAt: 0, retreated: false,
+      });
     }
     const view = buildViewmodel();
     camera.add(view.group);
+    function applyWeaponVisual() {
+      view.glowMat.color.setHex(WEAPONS[weaponId].color);
+      view.glowMat.emissive.setHex(WEAPONS[weaponId].color);
+    }
     const muzzleLight = new THREE.PointLight(0x22d3ee, 0, 6);
     scene.add(muzzleLight);
 
@@ -477,8 +525,13 @@ export default function ArenaGame() {
     let yaw = 0;
     let pitch = 0;
     let health = 100;
-    let ammo = MAG;
+    let weaponId: WeaponId = store.weapon;
+    const ammoByWeapon: Record<WeaponId, number> = { pulse: WEAPONS.pulse.mag, rapid: WEAPONS.rapid.mag };
+    const weapon = () => WEAPONS[weaponId];
+    const ammo = () => ammoByWeapon[weaponId];
     let reloadingUntil = 0;
+    let reloadDur = WEAPONS.pulse.reload;
+    applyWeaponVisual();
     let lastShotAt = -1;
     let firing = false;
     let sprintHeld = false;
@@ -501,7 +554,47 @@ export default function ArenaGame() {
     let hudTimer = 0;
     let disposed = false;
 
-    function placeEnemy(e: Enemy, initial = false) {
+    const takenSpots = new Map<string, number>();
+    function releaseSpot(e: ArenaEnemy) {
+      if (e.spotKey && takenSpots.get(e.spotKey) === e.id) takenSpots.delete(e.spotKey);
+      e.spotKey = '';
+    }
+    /** Claim a shielded spot beside a cover block (player cannot see it). */
+    function claimSpot(e: ArenaEnemy, preferFarAngle = false): boolean {
+      let best: { key: string; spot: THREE.Vector3; peek: THREE.Vector3; cost: number } | null = null;
+      COVERS.forEach((c, ci) => {
+        const sides: { spot: THREE.Vector3; peek: THREE.Vector3 }[] = [
+          { spot: new THREE.Vector3(c.x - c.w / 2 - 0.8, 0, c.z), peek: new THREE.Vector3(c.x - c.w / 2 - 0.8, 0, c.z + c.d / 2 + 0.9) },
+          { spot: new THREE.Vector3(c.x + c.w / 2 + 0.8, 0, c.z), peek: new THREE.Vector3(c.x + c.w / 2 + 0.8, 0, c.z - c.d / 2 - 0.9) },
+          { spot: new THREE.Vector3(c.x, 0, c.z - c.d / 2 - 0.8), peek: new THREE.Vector3(c.x + c.w / 2 + 0.9, 0, c.z - c.d / 2 - 0.8) },
+          { spot: new THREE.Vector3(c.x, 0, c.z + c.d / 2 + 0.8), peek: new THREE.Vector3(c.x - c.w / 2 - 0.9, 0, c.z + c.d / 2 + 0.8) },
+        ];
+        sides.forEach((sd, si) => {
+          const key = `${ci}:${si}`;
+          if (takenSpots.has(key) && takenSpots.get(key) !== e.id) return;
+          if (Math.abs(sd.spot.x) > ARENA_HALF - 0.8 || Math.abs(sd.spot.z) > ARENA_HALF - 0.8) return;
+          // spot must actually be shielded from the player by this block
+          if (hasLineOfSight(sd.spot, playerPos, [colliders[ci]])) return;
+          let cost = sd.spot.distanceTo(e.group.position) + Math.random() * 0.8;
+          if (preferFarAngle) {
+            const a1 = Math.atan2(e.group.position.x - playerPos.x, e.group.position.z - playerPos.z);
+            const a2 = Math.atan2(sd.spot.x - playerPos.x, sd.spot.z - playerPos.z);
+            cost -= Math.abs(angleDiff(a2, a1)) * 4;
+          }
+          if (!best || cost < best.cost) best = { key, spot: sd.spot, peek: sd.peek, cost };
+        });
+      });
+      if (!best) return false;
+      const chosen = best as { key: string; spot: THREE.Vector3; peek: THREE.Vector3 };
+      releaseSpot(e);
+      e.spotKey = chosen.key;
+      takenSpots.set(chosen.key, e.id);
+      e.target.copy(chosen.spot);
+      e.peekSpot.copy(chosen.peek);
+      return true;
+    }
+
+    function placeEnemy(e: ArenaEnemy, initial = false) {
       const sorted = [...ENEMY_SPAWNS].sort((a, b) => {
         const da = (a[0] - playerPos.x) ** 2 + (a[1] - playerPos.z) ** 2;
         const db = (b[0] - playerPos.x) ** 2 + (b[1] - playerPos.z) ** 2;
@@ -512,16 +605,34 @@ export default function ArenaGame() {
         : sorted[Math.floor(Math.random() * Math.min(4, sorted.length))];
       e.group.position.set(pick[0], 0, pick[1]);
       e.group.rotation.set(0, Math.atan2(playerPos.x - pick[0], playerPos.z - pick[1]), 0);
+      e.body.rotation.set(0, 0, 0);
+      e.body.position.y = 0;
+      e.body.scale.set(1, 1, 1);
       e.hp = 100;
       e.alive = true;
-      e.shootCd = 0.8 + Math.random() * 0.9;
+      e.retreated = false;
+      e.crouch = 0;
+      e.state = 'seek';
+      e.waypoint = null;
+      e.awareAt = elapsed + diff.reaction + 0.7;
+      e.flankAt = elapsed + 8 + Math.random() * 6;
       e.group.visible = true;
+      releaseSpot(e);
+      if (!claimSpot(e)) {
+        e.target.set(pick[0] * 0.6, 0, pick[1] * 0.6);
+        e.peekSpot.copy(e.target);
+      }
+      if (!initial) {
+        const a = Math.atan2(pick[0] - playerPos.x, pick[1] - playerPos.z);
+        audio.warning(panFor(a, yaw));
+      }
     }
 
     function resetMatch() {
       playerPos.set(0, 0, 11.5);
       yaw = 0; pitch = 0;
-      health = 100; ammo = MAG; reloadingUntil = 0;
+      health = 100; ammoByWeapon.pulse = WEAPONS.pulse.mag; ammoByWeapon.rapid = WEAPONS.rapid.mag; reloadingUntil = 0;
+      takenSpots.clear();
       score = 0; eliminations = 0; deaths = 0; shots = 0; hits = 0;
       timeLeft = MATCH_SECONDS;
       invulnUntil = elapsed + 1.5;
@@ -538,9 +649,19 @@ export default function ArenaGame() {
 
     function pushHud(force = false) {
       void force;
+      const indicators: { diff: number }[] = [];
+      for (const e of enemies) {
+        if (!e.alive) continue;
+        const a = Math.atan2(e.group.position.x - playerPos.x, e.group.position.z - playerPos.z);
+        const d = angleDiff(a, yaw + Math.PI);
+        if (Math.abs(d) > 0.65) indicators.push({ diff: d });
+      }
       setHud({
         health: Math.max(0, Math.ceil(health)),
-        ammo,
+        ammo: ammo(),
+        ammoMax: weapon().mag,
+        weapon: weapon().label,
+        indicators,
         reloading: elapsed < reloadingUntil,
         score, eliminations, deaths,
         timeLeft: Math.max(0, Math.ceil(timeLeft)),
@@ -570,10 +691,11 @@ export default function ArenaGame() {
       pushHud(true);
     }
 
-    function damagePlayer(amount: number) {
+    function damagePlayer(amount: number, fromAngle = yaw + Math.PI) {
       if (elapsed < invulnUntil || elapsed < deadUntil) return;
       health -= amount;
       setDamageFlash(Date.now());
+      setDamageDir({ diff: angleDiff(fromAngle, yaw + Math.PI), at: Date.now() });
       audio.hurt();
       if (health <= 0) {
         health = 0;
@@ -585,8 +707,9 @@ export default function ArenaGame() {
     }
 
     function startReload() {
-      if (ammo === MAG || elapsed < reloadingUntil || engine.current?.phase !== 'playing') return;
-      reloadingUntil = elapsed + 1.2;
+      if (ammo() === weapon().mag || elapsed < reloadingUntil || engine.current?.phase !== 'playing') return;
+      reloadDur = weapon().reload;
+      reloadingUntil = elapsed + reloadDur;
       audio.reload();
       pushHud(true);
     }
@@ -595,19 +718,21 @@ export default function ArenaGame() {
     raycaster.far = 60;
 
     function shoot() {
-      if (elapsed - lastShotAt < 0.2 || elapsed < deadUntil) return;
+      const w = weapon();
+      if (elapsed - lastShotAt < w.interval || elapsed < deadUntil) return;
       if (elapsed < reloadingUntil) return;
-      if (ammo <= 0) {
+      if (ammo() <= 0) {
         audio.empty();
         lastShotAt = elapsed;
         startReload();
         return;
       }
       lastShotAt = elapsed;
-      ammo--;
+      ammoByWeapon[weaponId]--;
       shots++;
-      recoil = 1;
-      audio.shoot();
+      recoil = weaponId === 'rapid' ? 0.55 : 1;
+      if (weaponId === 'rapid') audio.rapidShoot();
+      else audio.shoot();
       view.flash.visible = true;
       view.tip.getWorldPosition(tmpA);
       muzzleLight.position.copy(tmpA);
@@ -621,14 +746,14 @@ export default function ArenaGame() {
       const hitPoint = found.length > 0
         ? found[0].point.clone()
         : camera.position.clone().addScaledVector(tmpB, 40);
-      spawnTracer(tmpA.clone(), hitPoint, 0x67e8f9, elapsed);
-      spawnImpact(hitPoint, 0xa5f3fc, elapsed);
+      spawnTracer(tmpA.clone(), hitPoint, w.tracer, elapsed);
+      spawnImpact(hitPoint, w.tracer, elapsed);
 
       if (found.length > 0 && found[0].object.userData.enemyId !== undefined) {
         const e = enemies[found[0].object.userData.enemyId as number];
         if (e.alive) {
           hits++;
-          e.hp -= 34;
+          e.hp -= w.damage;
           e.flashUntil = elapsed + 0.12;
           score += 10;
           setHitMark(Date.now());
@@ -637,11 +762,23 @@ export default function ArenaGame() {
             e.alive = false;
             e.deathAt = elapsed;
             e.respawnAt = elapsed + 3.5;
+            releaseSpot(e);
             eliminations++;
             score += 100;
             showFeed('ELIMINATION +100');
             audio.elimination();
             spawnImpact(hitPoint, 0xff8a3d, elapsed);
+          }
+          if (e.alive && e.hp <= 30 && !e.retreated) {
+            e.retreated = true;
+            e.state = 'retreat';
+            e.waypoint = null;
+            releaseSpot(e);
+            const far = [...ENEMY_SPAWNS].sort((a, b) =>
+              ((b[0] - playerPos.x) ** 2 + (b[1] - playerPos.z) ** 2) -
+              ((a[0] - playerPos.x) ** 2 + (a[1] - playerPos.z) ** 2))[0];
+            e.target.set(far[0], 0, far[1]);
+            showFeed('ENEMY RETREATING');
           }
           if (score >= WIN_SCORE) {
             pushHud(true);
@@ -650,26 +787,29 @@ export default function ArenaGame() {
           }
         }
       }
-      if (ammo === 0) startReload();
+      if (ammo() === 0) startReload();
       pushHud(true);
     }
 
-    function enemyShoot(e: Enemy, dist: number, playerMoving: boolean) {
+    function enemyShoot(e: ArenaEnemy, dist: number, playerMoving: boolean) {
       const from = new THREE.Vector3();
       e.group.localToWorld(from.set(0.44, 1.22, 0.8));
       const target = new THREE.Vector3(playerPos.x, EYE - 0.25, playerPos.z);
-      let chance = 0.5 - dist * 0.012 - (playerMoving ? 0.14 : 0) - (sprintHeld ? 0.06 : 0);
-      chance = Math.max(0.12, Math.min(0.55, chance));
+      let chance = (0.5 - dist * 0.012 - (playerMoving ? 0.14 : 0) - (sprintHeld ? 0.06 : 0)) * diff.accuracy;
+      if (e.role === 'suppressor') chance *= 0.55;
+      chance = Math.max(0.1, Math.min(0.55, chance));
       const willHit = Math.random() < chance;
       if (!willHit) {
-        target.x += (Math.random() - 0.5) * 1.6;
+        const spread = e.role === 'suppressor' ? 2.3 : 1.6;
+        target.x += (Math.random() - 0.5) * spread;
         target.y += (Math.random() - 0.5) * 1.1;
-        target.z += (Math.random() - 0.5) * 1.6;
+        target.z += (Math.random() - 0.5) * spread;
       }
       spawnTracer(from, target, 0xff7a2f, elapsed);
       spawnImpact(target, 0xff8a3d, elapsed);
-      audio.enemyShoot();
-      if (willHit) damagePlayer(6 + Math.floor(Math.random() * 5));
+      const fromAngle = Math.atan2(e.group.position.x - playerPos.x, e.group.position.z - playerPos.z);
+      audio.enemyShoot(panFor(fromAngle, yaw));
+      if (willHit) damagePlayer(diff.enemyDamage + Math.floor(Math.random() * 3), fromAngle);
     }
 
     // ---- input ----
@@ -678,6 +818,7 @@ export default function ArenaGame() {
     function onKeyDown(ev: KeyboardEvent) {
       keys.add(ev.code);
       if (ev.code === 'KeyR') startReload();
+      if (ev.code === 'KeyQ') engine.current?.switchWeapon();
       if (ev.code === 'Space') { firing = true; ev.preventDefault(); }
     }
     function onKeyUp(ev: KeyboardEvent) {
@@ -773,6 +914,16 @@ export default function ArenaGame() {
       setFiring: (v) => { firing = v; },
       reload: () => startReload(),
       setSprint: (v) => { sprintHeld = v; },
+      switchWeapon: () => {
+        if (engine.current?.phase !== 'playing') return;
+        weaponId = weaponId === 'pulse' ? 'rapid' : 'pulse';
+        useGameStore.getState().setWeapon(weaponId);
+        reloadingUntil = 0;
+        applyWeaponVisual();
+        showFeed(weapon().label);
+        audio.place();
+        pushHud(true);
+      },
     };
     resetMatch();
     setPhase('ready');
@@ -798,7 +949,7 @@ export default function ArenaGame() {
         if (deadUntil > 0 && elapsed >= deadUntil) {
           deadUntil = 0;
           health = 100;
-          ammo = MAG;
+          ammoByWeapon[weaponId] = weapon().mag;
           playerPos.set(0, 0, 11.5);
           yaw = 0; pitch = 0;
           invulnUntil = elapsed + 2;
@@ -837,14 +988,14 @@ export default function ArenaGame() {
         if (firing) shoot();
         if (reloadingUntil > 0 && elapsed >= reloadingUntil) {
           reloadingUntil = 0;
-          ammo = MAG;
+          ammoByWeapon[weaponId] = weapon().mag;
           pushHud(true);
         }
         if (elapsed - lastShotAt > 0.06) view.flash.visible = false;
         muzzleLight.intensity = Math.max(0, muzzleLight.intensity - dt * 220);
         recoil = Math.max(0, recoil - dt * 7);
 
-        // enemies
+        // enemies — tactical FSM: seek cover, peek, burst, flank, retreat
         for (const e of enemies) {
           if (!e.alive) {
             const t = Math.min(1, (elapsed - e.deathAt) / 0.55);
@@ -862,58 +1013,135 @@ export default function ArenaGame() {
           const dz = playerPos.z - ep.z;
           const dist = Math.hypot(dx, dz);
           const los = hasLineOfSight(ep, playerPos, colliders);
-          e.strafeTimer -= dt;
-          if (e.strafeTimer <= 0) {
-            e.strafeTimer = 1.2 + Math.random() * 1.8;
-            if (Math.random() < 0.6) e.strafeDir *= -1;
-          }
-          const toX = dist > 0.01 ? dx / dist : 0;
-          const toZ = dist > 0.01 ? dz / dist : 0;
-          let mx = 0;
-          let mz = 0;
-          if (!los || dist > 10.5) {
-            mx = toX; mz = toZ;
-          } else if (dist < 5.5) {
-            mx = -toX * 0.7 + -toZ * e.strafeDir;
-            mz = -toZ * 0.7 + toX * e.strafeDir;
-          } else {
-            mx = -toZ * e.strafeDir + toX * 0.15;
-            mz = toX * e.strafeDir + toZ * 0.15;
-          }
-          // separation
-          for (const other of enemies) {
-            if (other === e || !other.alive) continue;
-            const sx = ep.x - other.group.position.x;
-            const sz = ep.z - other.group.position.z;
-            const sd = Math.hypot(sx, sz);
-            if (sd > 0.01 && sd < 1.6) {
-              mx += (sx / sd) * 0.8;
-              mz += (sz / sd) * 0.8;
+          const speed = diff.enemySpeed * (e.state === 'flank' ? 1.25 : e.state === 'retreat' ? 1.15 : 1);
+          let crouchTarget = 0;
+
+          const moveTo = (target: THREE.Vector3, sp: number): boolean => {
+            tmpA.set(target.x - ep.x, 0, target.z - ep.z);
+            const d = tmpA.length();
+            if (d < 0.25) { e.moving = false; return true; }
+            tmpA.normalize();
+            for (const other of enemies) {
+              if (other === e || !other.alive) continue;
+              tmpB.set(ep.x - other.group.position.x, 0, ep.z - other.group.position.z);
+              const sd = tmpB.length();
+              if (sd > 0.01 && sd < 1.5) tmpA.addScaledVector(tmpB.normalize(), 0.7);
+            }
+            tmpA.normalize();
+            ep.x += tmpA.x * Math.min(d, sp * dt);
+            ep.z += tmpA.z * Math.min(d, sp * dt);
+            pushOut(ep, 0.45, colliders);
+            e.moving = true;
+            e.walkPhase += dt * sp * 3.4;
+            return d < 0.4;
+          };
+          const enterCover = () => {
+            e.state = 'cover';
+            const base = e.role === 'defender' ? 1.7 : 1.25;
+            e.stateUntil = elapsed + (base + Math.random() * 1.3) * (diff.reaction / 0.6) + (e.retreated ? 1.2 : 0);
+          };
+
+          switch (e.state) {
+            case 'seek': {
+              if (moveTo(e.target, speed)) enterCover();
+              break;
+            }
+            case 'flank': {
+              const dest = e.waypoint ?? e.target;
+              if (moveTo(dest, speed)) {
+                if (e.waypoint) e.waypoint = null;
+                else enterCover();
+              }
+              break;
+            }
+            case 'retreat': {
+              if (moveTo(e.target, speed)) {
+                if (claimSpot(e)) e.state = 'seek';
+                else enterCover();
+              }
+              break;
+            }
+            case 'cover': {
+              crouchTarget = e.spotKey ? 1 : 0.35;
+              e.moving = false;
+              if (e.role === 'flanker' && elapsed >= e.flankAt) {
+                e.flankAt = elapsed + 9 + Math.random() * 6;
+                const oldA = Math.atan2(ep.x - playerPos.x, ep.z - playerPos.z);
+                if (claimSpot(e, true)) {
+                  const newA = Math.atan2(e.target.x - playerPos.x, e.target.z - playerPos.z);
+                  if (Math.abs(angleDiff(newA, oldA)) > 0.45) {
+                    const mid = oldA + angleDiff(newA, oldA) / 2;
+                    e.waypoint = new THREE.Vector3(
+                      playerPos.x + Math.sin(mid) * 11, 0,
+                      playerPos.z + Math.cos(mid) * 11,
+                    );
+                    e.state = 'flank';
+                    showFeed('ENEMY FLANKING');
+                    audio.warning(panFor(oldA, yaw));
+                    const sup = enemies.find((o) => o.alive && o.role === 'suppressor' && o.state === 'cover');
+                    if (sup) {
+                      sup.state = 'peek';
+                      sup.stateUntil = elapsed + diff.reaction * 0.7;
+                      sup.burstLeft = diff.burst + 3;
+                    }
+                    break;
+                  }
+                }
+              }
+              if (elapsed >= e.stateUntil && elapsed >= e.awareAt && elapsed >= deadUntil) {
+                e.state = 'peek';
+                e.stateUntil = elapsed + diff.reaction;
+                e.burstLeft = diff.burst + (e.role === 'suppressor' ? 3 : 0);
+              }
+              break;
+            }
+            case 'peek': {
+              crouchTarget = 0.25;
+              moveTo(e.peekSpot, speed * 1.5);
+              if (elapsed >= e.stateUntil) {
+                e.state = 'burst';
+                e.nextShotAt = elapsed;
+              }
+              break;
+            }
+            case 'burst': {
+              crouchTarget = 0.25;
+              e.moving = false;
+              if (elapsed >= e.nextShotAt && e.burstLeft > 0) {
+                if (los && dist < 24 && elapsed >= deadUntil) enemyShoot(e, dist, moving);
+                e.burstLeft--;
+                e.nextShotAt = elapsed + (e.role === 'suppressor' ? 0.17 : 0.24);
+              }
+              if (e.burstLeft <= 0) e.state = 'return';
+              break;
+            }
+            case 'return': {
+              crouchTarget = 0.7;
+              if (moveTo(e.target, speed * 1.4)) enterCover();
+              break;
             }
           }
-          const ml = Math.hypot(mx, mz) || 1;
-          ep.x += (mx / ml) * e.speed * dt;
-          ep.z += (mz / ml) * e.speed * dt;
-          pushOut(ep, 0.45, colliders);
-          const targetYaw = los || dist < 12
+
+          // pose: crouch, walk swing, flinch
+          e.crouch += (crouchTarget - e.crouch) * Math.min(1, dt * 6);
+          e.body.position.y = -0.34 * e.crouch + (e.moving ? Math.abs(Math.sin(e.walkPhase)) * 0.045 : 0);
+          e.body.scale.y = 1 - 0.15 * e.crouch;
+          e.hitbox.position.y = 0.98 - 0.3 * e.crouch;
+          e.hitbox.scale.y = 1 - 0.24 * e.crouch;
+          const flinch = elapsed < e.flashUntil ? -0.13 : 0;
+          e.body.rotation.x += (flinch - e.body.rotation.x) * Math.min(1, dt * 14);
+          const swing = e.moving ? Math.sin(e.walkPhase) * 0.62 : 0;
+          e.legL.rotation.x += (swing - e.legL.rotation.x) * Math.min(1, dt * 12);
+          e.legR.rotation.x += (-swing - e.legR.rotation.x) * Math.min(1, dt * 12);
+          e.armL.rotation.x = -0.7 + (e.moving ? Math.sin(e.walkPhase) * 0.4 : 0);
+          const fighting = e.state === 'cover' || e.state === 'peek' || e.state === 'burst';
+          const targetYaw = fighting
             ? Math.atan2(dx, dz)
-            : Math.atan2(mx, mz);
-          let dy = targetYaw - e.group.rotation.y;
-          while (dy > Math.PI) dy -= Math.PI * 2;
-          while (dy < -Math.PI) dy += Math.PI * 2;
-          e.group.rotation.y += dy * Math.min(1, dt * 7);
-          // walk bob
-          e.group.position.y = Math.abs(Math.sin(elapsed * 7 + e.id * 1.7)) * 0.05;
-          // hit flash
+            : Math.atan2(e.target.x - ep.x, e.target.z - ep.z);
+          e.group.rotation.y += angleDiff(targetYaw, e.group.rotation.y) * Math.min(1, dt * 6);
           const flashing = elapsed < e.flashUntil;
           e.torsoMat.emissive.setHex(flashing ? 0x7f1d1d : 0x000000);
           e.coreMat.emissiveIntensity = flashing ? 4 : 2.2;
-
-          e.shootCd -= dt;
-          if (los && dist < 23 && e.shootCd <= 0 && elapsed >= deadUntil) {
-            e.shootCd = 1.0 + Math.random() * 0.8;
-            enemyShoot(e, dist, moving);
-          }
         }
 
         hudTimer -= dt;
@@ -934,7 +1162,7 @@ export default function ArenaGame() {
       }
       const swayX = Math.sin(elapsed * 1.6) * 0.004;
       const swayY = Math.cos(elapsed * 2.1) * 0.004 + Math.abs(Math.sin(bobPhase)) * 0.012;
-      const reloadDip = elapsed < reloadingUntil ? Math.sin(((reloadingUntil - elapsed) / 1.2) * Math.PI) : 0;
+      const reloadDip = elapsed < reloadingUntil ? Math.sin(((reloadingUntil - elapsed) / reloadDur) * Math.PI) : 0;
       view.group.position.set(
         0.24 + swayX,
         -0.22 + swayY - reloadDip * 0.09,
@@ -1054,6 +1282,34 @@ export default function ArenaGame() {
           style={{ background: 'radial-gradient(ellipse at center, transparent 55%, rgba(220,38,38,0.4) 100%)' }}
         />
       )}
+      {damageDir && phase === 'playing' && (
+        <div key={damageDir.at} className="pointer-events-none absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2">
+          <svg
+            width="190" height="190" viewBox="0 0 100 100" aria-hidden="true"
+            style={{
+              transform: `rotate(${(-damageDir.diff * 180) / Math.PI}deg)`,
+              animation: 'damagefade 0.8s ease-out both',
+            }}
+          >
+            <path d="M 28 12 A 42 42 0 0 1 72 12" fill="none" stroke="#ef4444" strokeWidth="5" strokeLinecap="round" />
+          </svg>
+        </div>
+      )}
+      {phase === 'playing' && hud.indicators.map((ind, i) => (
+        <div
+          key={i}
+          className="pointer-events-none absolute top-1/2 z-20 -translate-y-1/2"
+          style={ind.diff < 0 ? { right: 6 } : { left: 6 }}
+          aria-hidden="true"
+        >
+          <span
+            className="block text-2xl font-black text-arena-warn"
+            style={{ transform: ind.diff < 0 ? 'none' : 'scaleX(-1)' }}
+          >
+            ▶
+          </span>
+        </div>
+      ))}
 
       {/* HUD */}
       {(phase === 'playing' || phase === 'paused') && (
@@ -1138,10 +1394,10 @@ export default function ArenaGame() {
             style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))', marginBottom: isTouch ? '7.5rem' : 0 }}
           >
             <p className="text-[9px] font-bold tracking-mega text-arena-muted">
-              {hud.reloading ? 'RELOADING…' : 'AMMO'}
+              {hud.reloading ? 'RELOADING…' : hud.weapon}
             </p>
             <p className={`text-3xl font-black leading-none ${hud.ammo <= 3 ? 'text-arena-warn' : ''}`}>
-              {hud.ammo}<span className="text-base text-arena-muted"> / {MAG}</span>
+              {hud.ammo}<span className="text-base text-arena-muted"> / {hud.ammoMax}</span>
             </p>
           </div>
         </>
@@ -1183,6 +1439,14 @@ export default function ArenaGame() {
             style={{ marginBottom: 'env(safe-area-inset-bottom)' }}
           >
             <div className="flex flex-col gap-3">
+              <button
+                type="button"
+                aria-label="Switch weapon"
+                className="grid h-14 w-14 place-items-center rounded-full border border-arena-line bg-black/55 text-[9px] font-black tracking-wider"
+                onPointerDown={(ev) => { ev.preventDefault(); engine.current?.switchWeapon(); }}
+              >
+                WEAPON
+              </button>
               <button
                 type="button"
                 aria-label="Reload"
@@ -1240,7 +1504,7 @@ export default function ArenaGame() {
             <p className="mt-3 text-xs leading-relaxed text-arena-muted">
               {isTouch
                 ? 'Left joystick to move · drag right side to aim · hold FIRE to shoot.'
-                : 'WASD to move · mouse to aim · click to shoot · Shift sprint · R reload · Esc pause.'}
+                : 'WASD to move · mouse to aim · click to shoot · Shift sprint · R reload · Q weapon · Esc pause.'}
             </p>
             {portrait && isTouch && (
               <p className="mt-2 text-[11px] font-bold tracking-wider text-arena-cyan">

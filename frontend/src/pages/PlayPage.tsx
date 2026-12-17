@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useGameStore, type GameMode } from '../stores/useGameStore';
+import { useGameStore, type Difficulty, type GameMode, type WeaponId } from '../stores/useGameStore';
 import { detectCapabilities, type DeviceCapabilities } from '../services/capabilities';
 import { checkServer, type ServerStatus } from '../services/serverStatus';
 
@@ -18,7 +18,7 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
     line: 'CAMERA · STAY IN PLACE',
     title: 'SINGLE MODE',
     detail:
-      'Rear camera on. Enemies spawn around you from random directions and come at you. Turn the phone to aim, tap FIRE to shoot. Reach 1000 points in 3:00 to win.',
+      'Rear camera on. Place virtual cover and entry points in your room, then a tactical squad walks in — taking cover, peeking, flanking, suppressing, with a drone joining later. Reach 1000 points in 3:00 to win.',
     accent: '#22d3ee',
   },
   {
@@ -26,7 +26,7 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
     line: '3D ARENA · NO CAMERA',
     title: 'ARENA PRACTICE',
     detail:
-      'First-person arena against 5 AI opponents. Joystick + drag-aim on phones, WASD + mouse on desktop. Same 1000-point target.',
+      'First-person arena against a tactical AI squad that uses cover, peeks, flanks and retreats. Joystick + drag-aim on phones, WASD + mouse on desktop.',
     accent: '#38bdf8',
   },
   {
@@ -41,6 +41,10 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
 export default function PlayPage() {
   const mode = useGameStore((s) => s.mode);
   const setMode = useGameStore((s) => s.setMode);
+  const difficulty = useGameStore((s) => s.difficulty);
+  const setDifficulty = useGameStore((s) => s.setDifficulty);
+  const weapon = useGameStore((s) => s.weapon);
+  const setWeapon = useGameStore((s) => s.setWeapon);
   const setPage = useGameStore((s) => s.setPage);
   const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
   const [teamSize, setTeamSize] = useState<1 | 2 | 4>(2);
@@ -106,6 +110,55 @@ export default function PlayPage() {
           </button>
         ))}
       </div>
+
+      {mode !== 'multiplayer' && (
+        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Difficulty and weapon">
+          <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">DIFFICULTY</h2>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            {(['easy', 'normal', 'hard'] as Difficulty[]).map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => setDifficulty(d)}
+                className={`py-3 text-[12px] font-black tracking-[0.18em] ${
+                  difficulty === d
+                    ? 'bg-arena-cyan text-black'
+                    : 'border border-arena-line text-arena-muted'
+                }`}
+              >
+                {d.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-arena-muted">
+            {difficulty === 'easy' && 'Slower enemy reactions, fewer attackers, gentler drone.'}
+            {difficulty === 'normal' && 'Balanced squad tactics with flanking and suppression.'}
+            {difficulty === 'hard' && 'Fast reactions, sharper bursts, more attackers, frequent drone.'}
+          </p>
+          <h2 className="mt-6 text-[11px] font-bold tracking-mega text-arena-muted">WEAPON</h2>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {([
+              { id: 'pulse' as WeaponId, name: 'PULSE RIFLE', detail: '12 rounds · heavy hits · balanced' },
+              { id: 'rapid' as WeaponId, name: 'RAPID BLASTER', detail: '24 rounds · fast fire · lighter hits' },
+            ]).map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => setWeapon(w.id)}
+                className={`p-4 text-left ${
+                  weapon === w.id
+                    ? 'border border-arena-cyan bg-arena-panel-2'
+                    : 'border border-arena-line'
+                }`}
+              >
+                <span className="block text-sm font-extrabold tracking-wide">{w.name}</span>
+                <span className="mt-1 block text-xs text-arena-muted">{w.detail}</span>
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-arena-muted">Switch weapons mid-match with the WEAPON button (or Q on desktop).</p>
+        </section>
+      )}
 
       {mode === 'multiplayer' && (
         <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team size">

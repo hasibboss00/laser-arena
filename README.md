@@ -29,10 +29,10 @@ capability check and a Normal Mode fallback everywhere else.
   with codes, teams and server-authoritative combat. Mode select already
   shows the three sizes with an honest "rooms opening next" state and live
   server status — no fake matches or players.
-- **Phase 4 — AR:** WebXR placement on supported Android; camera-based
+- **Phase 5 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).
-- **Phase 5 — Finalization:** audio, leaderboard sync, performance pass,
+- **Phase 6 — Finalization:** audio, leaderboard sync, performance pass,
   GitHub + Render deployment.
 
 No fake players, rankings, or statistics are shown anywhere. Guest stats start

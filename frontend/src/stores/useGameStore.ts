@@ -12,6 +12,8 @@ export interface MatchResult {
 }
 export type GameMode = 'single' | 'arena' | 'multiplayer';
 export type Quality = 'low' | 'medium' | 'high';
+export type Difficulty = 'easy' | 'normal' | 'hard';
+export type WeaponId = 'pulse' | 'rapid';
 
 export interface PlayerStats {
   matches: number;
@@ -34,6 +36,8 @@ interface GameState {
   musicVolume: number;
   muted: boolean;
   sensitivity: number;
+  difficulty: Difficulty;
+  weapon: WeaponId;
   stats: PlayerStats;
   setPage: (page: Page) => void;
   setMode: (mode: GameMode) => void;
@@ -43,6 +47,8 @@ interface GameState {
   setVolume: (key: 'masterVolume' | 'sfxVolume' | 'musicVolume', value: number) => void;
   setMuted: (muted: boolean) => void;
   setSensitivity: (value: number) => void;
+  setDifficulty: (difficulty: Difficulty) => void;
+  setWeapon: (weapon: WeaponId) => void;
   resetProfile: () => void;
   recordMatch: (result: MatchResult) => void;
 }
@@ -82,6 +88,8 @@ export const useGameStore = create<GameState>()(
       musicVolume: 50,
       muted: false,
       sensitivity: 50,
+      difficulty: 'normal',
+      weapon: 'pulse',
       stats: emptyStats,
       setPage: (page) => set({ page }),
       setMode: (mode) => set({ mode }),
@@ -91,6 +99,8 @@ export const useGameStore = create<GameState>()(
       setVolume: (key, value) => set({ [key]: value } as Partial<GameState>),
       setMuted: (muted) => set({ muted }),
       setSensitivity: (sensitivity) => set({ sensitivity }),
+      setDifficulty: (difficulty) => set({ difficulty }),
+      setWeapon: (weapon) => set({ weapon }),
       resetProfile: () => set({ username: guestName(), stats: emptyStats }),
       recordMatch: (result) =>
         set((state) => ({
@@ -125,6 +135,8 @@ export const useGameStore = create<GameState>()(
         musicVolume: state.musicVolume,
         muted: state.muted,
         sensitivity: state.sensitivity,
+        difficulty: state.difficulty,
+        weapon: state.weapon,
         stats: state.stats,
       }),
     },
