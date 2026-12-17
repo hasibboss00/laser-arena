@@ -5,21 +5,30 @@ import { GameAudio } from './audio';
 import { WEAPONS } from './tactical';
 import {
   clearSession, connectSocket, inviteLink, loadSession, multiplayerConfigured, saveSession,
-  type DuelShotEvent, type EliminationEvent, type HitEvent, type JoinAck, type MatchEnd,
-  type RoomState, type Snapshot, type Team,
+  type DuelShotEvent, type DuelVariant, type EliminationEvent, type HitEvent, type JoinAck,
+  type MatchEnd, type RoomState, type Snapshot, type Team,
 } from '../services/multiplayer';
-import { personVisible, screenToVideo, zoneAtPoint, type Landmark } from './duel/hitZones';
+import {
+  personBox, personVisible, screenToVideo, videoToScreen, zoneAtPoint, type Landmark,
+} from './duel/hitZones';
 
 /**
- * LIVE DUEL — 1v1 against the real person.
- * Each player's FRONT camera streams peer-to-peer (WebRTC) to the opponent;
- * the opponent's real body fills your screen. No avatar, no fake walls:
- * on-device pose estimation (MediaPipe Pose Landmarker lite) finds the
- * opponent's body parts in their live video, and a shot only damages when
- * the crosshair is on a visible body part. Hide behind something and those
- * landmarks vanish — no damage. Server fixes damage by zone and validates
- * fire rate/ammo; hit claims come from the shooter's device (trust-based,
- * rate-capped server-side).
+ * LIVE DUEL — 1v1 against the real person. Two variants:
+ *
+ * GUN DUEL (primary, co-located): both players stand facing each other.
+ * Rear camera, phone held sideways like a gun, fixed center crosshair —
+ * you aim by moving the phone. The person in front of you is the enemy.
+ * Nothing is streamed; pose estimation runs on your own rear-camera feed.
+ *
+ * REMOTE DUEL (secondary): front cameras stream peer-to-peer (WebRTC) so
+ * friends in different places see each other's real body full-screen.
+ *
+ * Both: no avatar, no fake walls. On-device pose estimation (MediaPipe
+ * Pose Landmarker lite) finds the opponent's body parts, and a shot only
+ * damages when the crosshair is on a visible body part. Hide behind
+ * something and those landmarks vanish — no damage. Server fixes damage
+ * by zone and validates fire rate/ammo; hit claims come from the
+ * shooter's device (trust-based, rate-capped server-side).
  */
 
 type Conn = 'connecting' | 'connected' | 'reconnecting' | 'error' | 'not-configured';
@@ -59,7 +68,8 @@ function fmtTime(s: number): string {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
-export default function DuelGame() {
+export default function DuelGame({ variant }: { variant: DuelVariant }) {
+  const gun = variant === 'gun';
   const setPage = useGameStore((s) => s.setPage);
   const username = useGameStore((s) => s.username);
   const startWeapon = useGameStore((s) => s.weapon);
@@ -84,6 +94,12 @@ export default function DuelGame() {
   const [oppHidden, setOppHidden] = useState(false);
   const [results, setResults] = useState<MatchEnd | null>(null);
   const [connectSecs, setConnectSecs] = useState(0);
+  const [isLandscape, setIsLandscape] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth > window.innerHeight,
+  );
+  // Gun mode target brackets (screen fractions) + crosshair-on-body flag.
+  const [brackets, setBrackets] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [onTarget, setOnTarget] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
   const roomRef = useRef<RoomState | null>(null);
@@ -96,9 +112,13 @@ export default function DuelGame() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const makingOfferRef = useRef(false);
   const ignoreOfferRef = useRef(false);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  /** Full-screen battlefield video: rear camera (gun) or opponent stream (remote). */
+  const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const landmarkerRef = useRef<{ detectForVideo: (v: HTMLVideoElement, t: number) => { landmarks?: Landmark[][] }; close?: () => void } | null>(null);
+  const poseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bracketsRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const onTargetRef = useRef(false);
+  const landmarkerRef = useRef<{ detectForVideo: (v: HTMLVideoElement | HTMLCanvasElement, t: number) => { landmarks?: Landmark[][] }; close?: () => void } | null>(null);
   const landmarksRef = useRef<{ lm: Landmark[] | null; at: number }>({ lm: null, at: 0 });
   const lastPersonAtRef = useRef(0);
   const crosshairRef = useRef(crosshair);
@@ -134,24 +154,69 @@ export default function DuelGame() {
     return () => window.clearInterval(t);
   }, [conn]);
 
+  // Gun mode is landscape-only: track orientation for the ROTATE overlay
+  // and the ready handshake. iOS Safari has no orientation lock, so the
+  // overlay prompt is the mechanism there.
+  useEffect(() => {
+    if (!gun) return;
+    const update = () => setIsLandscape(window.innerWidth > window.innerHeight);
+    update();
+    const mq = window.matchMedia('(orientation: landscape)');
+    mq.addEventListener?.('change', update);
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    return () => {
+      mq.removeEventListener?.('change', update);
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
+    };
+  }, [gun]);
+
+  /** Best-effort fullscreen + landscape lock; needs a user gesture. */
+  const goLandscape = useCallback(async () => {
+    if (!gun) return;
+    try {
+      await document.documentElement.requestFullscreen();
+    } catch { /* unsupported / no gesture — ROTATE overlay covers it */ }
+    try {
+      await screen.orientation.lock('landscape');
+    } catch { /* iOS Safari: no lock, overlay prompt instead */ }
+  }, [gun]);
+
+  const exitLandscape = useCallback(() => {
+    if (!gun) return;
+    try { screen.orientation.unlock(); } catch { /* not locked */ }
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+  }, [gun]);
+
   // ---- camera ----
   const startCamera = useCallback(async () => {
     if (localStreamRef.current) return true;
     setCamState('requesting');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          frameRate: { ideal: 30, max: 30 },
-        },
+        video: gun
+          ? {
+              // Rear camera, landscape: the phone is the gun, the real
+              // opponent stands in front of it. Nothing is streamed.
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30, max: 30 },
+            }
+          : {
+              facingMode: 'user',
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+              frameRate: { ideal: 30, max: 30 },
+            },
         audio: false,
       });
       localStreamRef.current = stream;
       setCamState('on');
       socketRef.current?.emit('player:camera', { camera: true });
-      const pc = pcRef.current;
+      bindMainVideo();
+      const pc = gun ? null : pcRef.current;
       if (pc) {
         for (const track of stream.getTracks()) {
           if (!pc.getSenders().some((s) => s.track === track)) pc.addTrack(track, stream);
@@ -164,7 +229,7 @@ export default function DuelGame() {
       socketRef.current?.emit('player:camera', { camera: false });
       return false;
     }
-  }, []);
+  }, [gun]);
 
   function capBitrate(pc: RTCPeerConnection) {
     for (const sender of pc.getSenders()) {
@@ -191,7 +256,7 @@ export default function DuelGame() {
     };
     pc.ontrack = (e) => {
       remoteStreamRef.current = e.streams[0] ?? new MediaStream([e.track]);
-      bindRemoteVideo();
+      bindMainVideo();
     };
     pc.onconnectionstatechange = () => {
       const st = pc.connectionState;
@@ -263,17 +328,18 @@ export default function DuelGame() {
     }
   }, [ensurePeer]);
 
-  function bindRemoteVideo() {
-    const v = remoteVideoRef.current;
-    if (v && remoteStreamRef.current && v.srcObject !== remoteStreamRef.current) {
-      v.srcObject = remoteStreamRef.current;
+  function bindMainVideo() {
+    const v = mainVideoRef.current;
+    const stream = gun ? localStreamRef.current : remoteStreamRef.current;
+    if (v && stream && v.srcObject !== stream) {
+      v.srcObject = stream;
       void v.play().catch(() => undefined);
     }
   }
 
   // Keep video elements bound across lobby/match layout switches.
   useEffect(() => {
-    bindRemoteVideo();
+    bindMainVideo();
     const lv = localVideoRef.current;
     if (lv && localStreamRef.current && lv.srcObject !== localStreamRef.current) {
       lv.srcObject = localStreamRef.current;
@@ -282,10 +348,11 @@ export default function DuelGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, camState, rtcState, room?.players.length]);
 
-  // Start peer connection once both players are in the room.
+  // Remote duel only: start peer connection once both players are in.
+  // Gun duel streams nothing — the opponent is physically in front of you.
   useEffect(() => {
-    if (room && room.players.length >= 2 && myId) ensurePeer();
-  }, [room, myId, ensurePeer]);
+    if (!gun && room && room.players.length >= 2 && myId) ensurePeer();
+  }, [gun, room, myId, ensurePeer]);
 
   // ---- pose model ----
   const loadPose = useCallback(async () => {
@@ -321,7 +388,11 @@ export default function DuelGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [Boolean(room)]);
 
-  // Pose detection loop on the opponent's incoming video (~14 fps).
+  // Pose detection loop (~14 fps) on the battlefield video: the local
+  // rear-camera feed in gun mode, the opponent's stream in remote mode.
+  // Frames are downscaled to max 640px wide before inference so a 720p
+  // rear feed stays cheap on mid-range phones; landmark coords are
+  // normalized, so scaling does not affect hit math.
   useEffect(() => {
     if (poseState !== 'ready') return;
     let raf = 0;
@@ -330,14 +401,28 @@ export default function DuelGame() {
       raf = requestAnimationFrame(loop);
       if (t - last < 70) return;
       last = t;
-      const video = remoteVideoRef.current;
+      const video = mainVideoRef.current;
       const lm = landmarkerRef.current;
       if (!video || !lm || video.readyState < 2 || video.videoWidth === 0) return;
       try {
-        const result = lm.detectForVideo(video, performance.now());
+        let input: HTMLVideoElement | HTMLCanvasElement = video;
+        if (video.videoWidth > 640) {
+          if (!poseCanvasRef.current) poseCanvasRef.current = document.createElement('canvas');
+          const canvas = poseCanvasRef.current;
+          const scale = 640 / video.videoWidth;
+          canvas.width = 640;
+          canvas.height = Math.max(2, Math.round(video.videoHeight * scale));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            input = canvas;
+          }
+        }
+        const result = lm.detectForVideo(input, performance.now());
         const pose = result.landmarks?.[0] ?? null;
         landmarksRef.current = { lm: pose, at: Date.now() };
         if (personVisible(pose)) lastPersonAtRef.current = Date.now();
+        if (gun) updateTargetFeedback(video, pose);
       } catch { /* transient frame errors are fine */ }
     };
     raf = requestAnimationFrame(loop);
@@ -348,16 +433,80 @@ export default function DuelGame() {
       cancelAnimationFrame(raf);
       window.clearInterval(hiddenTimer);
     };
-  }, [poseState]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [poseState, gun]);
 
-  // Ready handshake: camera on + video connected -> ready (pose may still load).
+  /**
+   * Gun mode pre-shot feedback: target brackets around the detected
+   * person and a crosshair-on-body flag. State updates only on real
+   * change so the 14fps loop does not re-render constantly.
+   */
+  function updateTargetFeedback(video: HTMLVideoElement, pose: Landmark[] | null) {
+    const rect = video.getBoundingClientRect();
+    const aspect = video.videoWidth / video.videoHeight;
+    const box = pose && rect.width > 0 ? personBox(pose, aspect) : null;
+    let next: typeof bracketsRef.current = null;
+    if (box) {
+      const tl = videoToScreen(box.x0, box.y0, rect.width, rect.height, video.videoWidth, video.videoHeight);
+      const br = videoToScreen(box.x1, box.y1, rect.width, rect.height, video.videoWidth, video.videoHeight);
+      next = {
+        x0: tl.x / rect.width, y0: tl.y / rect.height,
+        x1: br.x / rect.width, y1: br.y / rect.height,
+      };
+    }
+    const prev = bracketsRef.current;
+    const moved = !prev || !next
+      ? prev !== next
+      : Math.abs(prev.x0 - next.x0) > 0.01 || Math.abs(prev.y0 - next.y0) > 0.01
+        || Math.abs(prev.x1 - next.x1) > 0.01 || Math.abs(prev.y1 - next.y1) > 0.01;
+    if (moved) {
+      bracketsRef.current = next;
+      setBrackets(next);
+    }
+    // Center crosshair on a visible body part?
+    const center = screenToVideo(
+      rect.width / 2, rect.height / 2, rect.width, rect.height,
+      video.videoWidth, video.videoHeight,
+    );
+    const locked = Boolean(pose && zoneAtPoint(pose, center, aspect));
+    if (locked !== onTargetRef.current) {
+      onTargetRef.current = locked;
+      setOnTarget(locked);
+    }
+  }
+
+  // Ready handshake. Gun: rear camera live + body tracking loaded +
+  // landscape. Remote: camera on + video connected.
   useEffect(() => {
     if (phase !== 'initializing' || readySentRef.current) return;
-    if (camState === 'on' && rtcState === 'connected') {
+    const ready = gun
+      ? camState === 'on' && poseState === 'ready' && isLandscape
+      : camState === 'on' && rtcState === 'connected';
+    if (ready) {
       readySentRef.current = true;
       socketRef.current?.emit('match:ready', { camera: true });
     }
-  }, [phase, camState, rtcState]);
+  }, [phase, gun, camState, rtcState, poseState, isLandscape]);
+
+  /**
+   * A code/session can belong to a team room or the other duel variant —
+   * hand over to the right screen (session saved, it rejoins there).
+   */
+  function redirectIfWrongRoom(ack: JoinAck): boolean {
+    if (!ack.ok || !ack.code || !ack.token || !ack.room) return false;
+    if (ack.room.mode !== 'duel') {
+      saveSession({ code: ack.code, token: ack.token });
+      setPage('multiplayer');
+      return true;
+    }
+    const roomVariant = ack.room.variant ?? 'remote';
+    if (roomVariant !== variant) {
+      saveSession({ code: ack.code, token: ack.token });
+      setPage(roomVariant === 'gun' ? 'gunduel' : 'duel');
+      return true;
+    }
+    return false;
+  }
 
   // ---- socket lifecycle ----
   useEffect(() => {
@@ -370,12 +519,7 @@ export default function DuelGame() {
     const handleJoinAck = (ack: JoinAck, wasRejoin: boolean) => {
       setBusy(false);
       if (ack.ok && ack.code && ack.token && ack.playerId && ack.team && ack.room) {
-        if (ack.room.mode !== 'duel') {
-          // This code belongs to a team room — hand over to that screen.
-          saveSession({ code: ack.code, token: ack.token });
-          setPage('multiplayer');
-          return;
-        }
+        if (redirectIfWrongRoom(ack)) return;
         myIdRef.current = ack.playerId;
         myTeamRef.current = ack.team;
         roomRef.current = ack.room;
@@ -485,7 +629,7 @@ export default function DuelGame() {
           setHud((h) => ({ ...h, oppHealth: shot.targetHealth ?? h.oppHealth }));
         }
       } else {
-        setTracer({ x: 0.5, y: 0.35, at: Date.now(), incoming: true });
+        setTracer({ x: 0.5, y: gun ? 0.5 : 0.35, at: Date.now(), incoming: true });
         audioRef.current?.enemyShoot();
         if (!shot.hitId) showFeed('OPPONENT MISSED');
       }
@@ -540,6 +684,7 @@ export default function DuelGame() {
 
     return () => {
       leavingRef.current = true;
+      exitLandscape();
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
       pcRef.current?.close();
@@ -603,7 +748,7 @@ export default function DuelGame() {
     audio();
     setBusy(true);
     setError('');
-    socket.emit('room:create', { mode: 'duel', callsign: username }, (ack: JoinAck) => {
+    socket.emit('room:create', { mode: 'duel', variant, callsign: username }, (ack: JoinAck) => {
       setBusy(false);
       if (ack.ok && ack.code && ack.token && ack.playerId && ack.team && ack.room) {
         myIdRef.current = ack.playerId;
@@ -629,11 +774,7 @@ export default function DuelGame() {
     socket.emit('room:join', { code, callsign: username }, (ack: JoinAck) => {
       setBusy(false);
       if (ack.ok && ack.code && ack.token && ack.playerId && ack.team && ack.room) {
-        if (ack.room.mode !== 'duel') {
-          saveSession({ code: ack.code, token: ack.token });
-          setPage('multiplayer');
-          return;
-        }
+        if (redirectIfWrongRoom(ack)) return;
         myIdRef.current = ack.playerId;
         myTeamRef.current = ack.team;
         roomRef.current = ack.room;
@@ -649,6 +790,7 @@ export default function DuelGame() {
 
   function leave(toPage: 'play' | 'home' = 'play') {
     leavingRef.current = true;
+    exitLandscape();
     socketRef.current?.emit('room:leave');
     clearSession();
     setPage(toPage);
@@ -658,6 +800,8 @@ export default function DuelGame() {
     const socket = socketRef.current;
     if (!socket || busy) return;
     audio();
+    // Gun mode: this tap is the user gesture for fullscreen + landscape lock.
+    void goLandscape();
     setBusy(true);
     setError('');
     socket.emit('match:start', {}, (ack: { ok: boolean; error?: string }) => {
@@ -750,15 +894,18 @@ export default function DuelGame() {
     statsRef.current.shots++;
     if (weapon === 'pulse') audio().shoot(); else audio().rapidShoot();
 
-    // Pose-based hit test on the opponent's live video frame.
+    // Pose-based hit test. Gun: fixed center crosshair on the local rear
+    // feed — you aimed by moving the phone. Remote: dragged crosshair on
+    // the opponent's streamed video. Stale pose (>500ms) = miss.
     let zone: ReturnType<typeof zoneAtPoint> = null;
-    const video = remoteVideoRef.current;
+    const video = mainVideoRef.current;
     const { lm, at } = landmarksRef.current;
-    if (video && lm && now - at < 450 && video.videoWidth > 0) {
+    const aim = gun ? { x: 0.5, y: 0.5 } : crosshairRef.current;
+    if (video && lm && now - at < 500 && video.videoWidth > 0) {
       const rect = video.getBoundingClientRect();
       const pt = screenToVideo(
-        crosshairRef.current.x * rect.width,
-        crosshairRef.current.y * rect.height,
+        aim.x * rect.width,
+        aim.y * rect.height,
         rect.width,
         rect.height,
         video.videoWidth,
@@ -766,7 +913,7 @@ export default function DuelGame() {
       );
       zone = zoneAtPoint(lm, pt, video.videoWidth / video.videoHeight);
     }
-    setTracer({ x: crosshairRef.current.x, y: crosshairRef.current.y, at: now, incoming: false });
+    setTracer({ x: aim.x, y: aim.y, at: now, incoming: false });
     socket.emit('duel:shoot', { weapon, zone });
     setHud((h) => ({ ...h, ammo: ammoRef.current[weapon] }));
     if (ammoRef.current[weapon] === 0) reload();
@@ -801,16 +948,36 @@ export default function DuelGame() {
         <button type="button" onClick={() => leave('play')} className="self-start text-[12px] font-bold tracking-[0.2em] text-arena-muted">
           ← BACK
         </button>
-        <p className="mt-8 text-[11px] font-bold tracking-mega text-arena-warn">LIVE DUEL · 1 VS 1</p>
-        <h1 className="mt-2 text-3xl font-black tracking-wide">REAL OPPONENT.<br />REAL BODY. NO ROBOTS.</h1>
-        <p className="mt-3 text-sm leading-relaxed text-arena-muted">
-          Your front camera streams live to your opponent, and theirs to you. Aim at their
-          real body — head, torso, arms, legs. Hide behind something and you cannot be hit.
-          No avatar, no fake walls.
+        <p className="mt-8 text-[11px] font-bold tracking-mega text-arena-warn">
+          {gun ? 'GUN DUEL · 1 VS 1 · SAME PLACE' : 'REMOTE DUEL · 1 VS 1 · LIVE VIDEO'}
         </p>
-        <p className="mt-2 text-xs leading-relaxed text-arena-muted">
-          Your opponent will see your live camera. Audio stays off.
-        </p>
+        <h1 className="mt-2 text-3xl font-black tracking-wide">
+          {gun ? <>YOUR PHONE IS THE GUN.<br />THE PERSON IN FRONT IS THE ENEMY.</> : <>REAL OPPONENT.<br />REAL BODY. NO ROBOTS.</>}
+        </h1>
+        {gun ? (
+          <>
+            <p className="mt-3 text-sm leading-relaxed text-arena-muted">
+              Stand facing your opponent, 2–4 metres apart. Hold your phone sideways
+              like a gun — rear camera on, crosshair in the centre. Move the phone to
+              aim at their real body: head, torso, arms, legs. They hide or dodge,
+              you miss. No avatar, no fake walls, nothing is streamed.
+            </p>
+            <p className="mt-2 text-xs leading-relaxed text-arena-muted">
+              Both of you join the same room code so health, score and time stay in sync.
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="mt-3 text-sm leading-relaxed text-arena-muted">
+              For a friend in another place: your front camera streams live to your
+              opponent, and theirs to you. Aim at their real body — head, torso, arms,
+              legs. Hide behind something and you cannot be hit. No avatar, no fake walls.
+            </p>
+            <p className="mt-2 text-xs leading-relaxed text-arena-muted">
+              Your opponent will see your live camera. Audio stays off.
+            </p>
+          </>
+        )}
 
         <div className="mt-6 border border-arena-line bg-arena-panel p-5">
           {conn === 'not-configured' && <p className="text-sm text-arena-warn">Server not connected in this build.</p>}
@@ -829,7 +996,7 @@ export default function DuelGame() {
                 onClick={createDuel}
                 className="clip-tag w-full bg-arena-warn py-4 text-sm font-black tracking-[0.25em] text-black disabled:opacity-50"
               >
-                CREATE DUEL
+                {gun ? 'CREATE GUN DUEL' : 'CREATE REMOTE DUEL'}
               </button>
               <div className="my-4 flex items-center gap-3 text-[11px] font-bold tracking-mega text-arena-muted">
                 <span className="h-px flex-1 bg-arena-line" /> OR JOIN WITH CODE <span className="h-px flex-1 bg-arena-line" />
@@ -865,15 +1032,15 @@ export default function DuelGame() {
 
   return (
     <main className="relative h-dvh w-full overflow-hidden bg-black text-white select-none">
-      {/* Opponent live video — the whole battlefield */}
+      {/* Battlefield video: rear camera (gun) / opponent stream (remote) */}
       <video
-        ref={remoteVideoRef}
+        ref={mainVideoRef}
         autoPlay
         playsInline
         muted
         className="absolute inset-0 h-full w-full object-cover"
       />
-      {rtcState !== 'connected' && (
+      {!gun && rtcState !== 'connected' && (
         <div className="absolute inset-0 grid place-items-center bg-arena-bg/90 px-6 text-center">
           <div>
             <p className="text-[11px] font-bold tracking-mega text-arena-warn">LIVE DUEL</p>
@@ -899,13 +1066,37 @@ export default function DuelGame() {
         </div>
       )}
 
-      {/* Aim layer */}
-      {phase === 'playing' && (
+      {/* Aim layer — remote duel only. Gun duel aims by moving the phone. */}
+      {!gun && phase === 'playing' && (
         <div
           className="absolute inset-0 touch-none"
           onPointerDown={aimPointer}
           onPointerMove={(e) => { if (e.buttons > 0) aimPointer(e); }}
         />
+      )}
+
+      {/* Gun mode target brackets around the detected person */}
+      {gun && brackets && (phase === 'playing' || phase === 'initializing') && (
+        <div
+          className="pointer-events-none absolute"
+          style={{
+            left: `${brackets.x0 * 100}%`,
+            top: `${brackets.y0 * 100}%`,
+            width: `${(brackets.x1 - brackets.x0) * 100}%`,
+            height: `${(brackets.y1 - brackets.y0) * 100}%`,
+          }}
+        >
+          {(['left-0 top-0 border-l-2 border-t-2', 'right-0 top-0 border-r-2 border-t-2',
+            'left-0 bottom-0 border-l-2 border-b-2', 'right-0 bottom-0 border-r-2 border-b-2'] as const).map((pos) => (
+            <span
+              key={pos}
+              className={`absolute h-6 w-6 ${pos} ${onTarget ? 'border-red-500' : 'border-arena-cyan/80'}`}
+            />
+          ))}
+          <span className={`absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap text-[10px] font-black tracking-[0.25em] ${onTarget ? 'text-red-400' : 'text-arena-cyan'}`}>
+            {onTarget ? 'TARGET LOCKED' : 'ENEMY'}
+          </span>
+        </div>
       )}
 
       {/* Tracer */}
@@ -923,18 +1114,22 @@ export default function DuelGame() {
         </svg>
       )}
 
-      {/* Crosshair */}
+      {/* Crosshair — fixed centre in gun mode (aim by moving the phone),
+          dragged in remote mode. Red when it sits on the enemy's body. */}
       {phase === 'playing' && (
         <div
           className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
-          style={{ left: `${crosshair.x * 100}%`, top: `${crosshair.y * 100}%` }}
+          style={{
+            left: `${(gun ? 0.5 : crosshair.x) * 100}%`,
+            top: `${(gun ? 0.5 : crosshair.y) * 100}%`,
+          }}
         >
-          <div className={`relative h-12 w-12 rounded-full border-2 ${oppHidden ? 'border-white/40' : 'border-arena-cyan'}`}>
-            <span className="absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-arena-warn" />
-            <span className="absolute left-1/2 top-[-8px] h-3 w-0.5 -translate-x-1/2 bg-arena-cyan" />
-            <span className="absolute left-1/2 bottom-[-8px] h-3 w-0.5 -translate-x-1/2 bg-arena-cyan" />
-            <span className="absolute top-1/2 left-[-8px] h-0.5 w-3 -translate-y-1/2 bg-arena-cyan" />
-            <span className="absolute top-1/2 right-[-8px] h-0.5 w-3 -translate-y-1/2 bg-arena-cyan" />
+          <div className={`relative h-12 w-12 rounded-full border-2 ${gun && onTarget ? 'border-red-500' : oppHidden ? 'border-white/40' : 'border-arena-cyan'}`}>
+            <span className={`absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${gun && onTarget ? 'bg-red-500' : 'bg-arena-warn'}`} />
+            <span className={`absolute left-1/2 top-[-8px] h-3 w-0.5 -translate-x-1/2 ${gun && onTarget ? 'bg-red-500' : 'bg-arena-cyan'}`} />
+            <span className={`absolute left-1/2 bottom-[-8px] h-3 w-0.5 -translate-x-1/2 ${gun && onTarget ? 'bg-red-500' : 'bg-arena-cyan'}`} />
+            <span className={`absolute top-1/2 left-[-8px] h-0.5 w-3 -translate-y-1/2 ${gun && onTarget ? 'bg-red-500' : 'bg-arena-cyan'}`} />
+            <span className={`absolute top-1/2 right-[-8px] h-0.5 w-3 -translate-y-1/2 ${gun && onTarget ? 'bg-red-500' : 'bg-arena-cyan'}`} />
           </div>
           {showHit && hitMark && (
             <p className={`mt-3 -translate-x-1/4 whitespace-nowrap text-center text-sm font-black tracking-widest ${hitMark.label === 'MISS' ? 'text-white/70' : 'text-arena-warn'}`}>
@@ -965,8 +1160,10 @@ export default function DuelGame() {
           {healthBar(oppName, hud.oppHealth, '#f97316')}
         </div>
         {feed && <p className="mt-2 text-center text-sm font-black tracking-[0.2em] text-arena-cyan">{feed}</p>}
-        {phase === 'playing' && oppHidden && rtcState === 'connected' && (
-          <p className="mt-1 text-center text-[11px] font-black tracking-[0.25em] text-white/70">OPPONENT HIDDEN</p>
+        {phase === 'playing' && oppHidden && (gun ? camState === 'on' : rtcState === 'connected') && (
+          <p className="mt-1 text-center text-[11px] font-black tracking-[0.25em] text-white/70">
+            {gun ? 'ENEMY HIDDEN' : 'OPPONENT HIDDEN'}
+          </p>
         )}
         {poseState === 'loading' && (
           <p className="mt-1 text-center text-[11px] font-black tracking-[0.25em] text-arena-warn">LOADING BODY TRACKING…</p>
@@ -982,11 +1179,13 @@ export default function DuelGame() {
         )}
       </div>
 
-      {/* Own preview */}
-      <div className="absolute bottom-[max(6.5rem,env(safe-area-inset-bottom))] left-3 w-24 overflow-hidden border border-white/40 sm:w-32">
-        <video ref={localVideoRef} autoPlay playsInline muted className="aspect-[4/3] w-full -scale-x-100 object-cover" />
-        <p className="bg-black/70 px-1 py-0.5 text-center text-[9px] font-black tracking-widest">YOU · LIVE</p>
-      </div>
+      {/* Own preview — remote duel only (gun mode: you ARE the gun) */}
+      {!gun && (
+        <div className="absolute bottom-[max(6.5rem,env(safe-area-inset-bottom))] left-3 w-24 overflow-hidden border border-white/40 sm:w-32">
+          <video ref={localVideoRef} autoPlay playsInline muted className="aspect-[4/3] w-full -scale-x-100 object-cover" />
+          <p className="bg-black/70 px-1 py-0.5 text-center text-[9px] font-black tracking-widest">YOU · LIVE</p>
+        </div>
+      )}
 
       {/* Bottom controls */}
       {phase === 'playing' && (
@@ -1001,12 +1200,14 @@ export default function DuelGame() {
           </div>
           <div className="text-center">
             <p className="text-2xl font-black tabular-nums">{hud.ammo}<span className="text-sm text-white/60">/{WEAPONS[hud.weapon].mag}</span></p>
-            <p className="text-[10px] font-bold tracking-widest text-white/70">DRAG TO AIM</p>
+            <p className="text-[10px] font-bold tracking-widest text-white/70">
+              {gun ? 'MOVE PHONE TO AIM' : 'DRAG TO AIM'}
+            </p>
           </div>
           <button
             type="button"
             onPointerDown={(e) => { e.preventDefault(); fire(); }}
-            className="clip-tag bg-arena-warn px-8 py-6 text-base font-black tracking-[0.25em] text-black active:bg-orange-300"
+            className={`clip-tag bg-arena-warn font-black tracking-[0.25em] text-black active:bg-orange-300 ${gun ? 'rounded-full px-10 py-10 text-lg' : 'px-8 py-6 text-base'}`}
           >
             FIRE
           </button>
@@ -1018,7 +1219,9 @@ export default function DuelGame() {
         <div className="absolute inset-0 overflow-y-auto bg-arena-bg/92 px-4 py-6">
           <div className="mx-auto w-full max-w-xl">
             <div className="flex items-center justify-between">
-              <p className="text-[11px] font-bold tracking-mega text-arena-warn">LIVE DUEL LOBBY</p>
+              <p className="text-[11px] font-bold tracking-mega text-arena-warn">
+                {gun ? 'GUN DUEL LOBBY' : 'REMOTE DUEL LOBBY'}
+              </p>
               <button type="button" onClick={() => leave('play')} className="text-[12px] font-bold tracking-[0.2em] text-arena-muted">LEAVE</button>
             </div>
             <p className="mt-4 text-center text-[11px] font-bold tracking-mega text-arena-muted">DUEL CODE</p>
@@ -1027,7 +1230,7 @@ export default function DuelGame() {
               <button type="button" onClick={() => void copyText(room.code, 'code')} className="border border-arena-line bg-arena-panel py-3 text-[12px] font-black tracking-widest">
                 {copied === 'code' ? 'COPIED' : 'COPY CODE'}
               </button>
-              <button type="button" onClick={() => void copyText(inviteLink(room.code, true), 'link')} className="border border-arena-cyan bg-arena-panel py-3 text-[12px] font-black tracking-widest text-arena-cyan">
+              <button type="button" onClick={() => void copyText(inviteLink(room.code, variant), 'link')} className="border border-arena-cyan bg-arena-panel py-3 text-[12px] font-black tracking-widest text-arena-cyan">
                 {copied === 'link' ? 'COPIED' : 'COPY INVITE LINK'}
               </button>
             </div>
@@ -1056,18 +1259,40 @@ export default function DuelGame() {
             </div>
 
             <div className="mt-5 border border-arena-line bg-arena-panel p-4">
-              <p className="text-sm font-bold">Your camera</p>
-              <p className="mt-1 text-xs leading-relaxed text-arena-muted">
-                Front camera, live to your opponent only. They aim at your real body —
-                step behind something to break their aim. Audio stays off.
-              </p>
+              <p className="text-sm font-bold">{gun ? 'Your gun camera' : 'Your camera'}</p>
+              {gun ? (
+                <p className="mt-1 text-xs leading-relaxed text-arena-muted">
+                  Stand facing your opponent, 2–4 metres apart. Hold your phone
+                  sideways like a gun — rear camera, crosshair in the centre, move
+                  the phone to aim. Nothing is streamed; the enemy is really there.
+                </p>
+              ) : (
+                <p className="mt-1 text-xs leading-relaxed text-arena-muted">
+                  Front camera, live to your opponent only. They aim at your real body —
+                  step behind something to break their aim. Audio stays off.
+                </p>
+              )}
+              {gun && camState === 'on' && (
+                <div className="relative mt-3 overflow-hidden border border-arena-line">
+                  <video ref={localVideoRef} autoPlay playsInline muted className="aspect-video w-full object-cover" />
+                  <span className="pointer-events-none absolute left-1/2 top-1/2 h-8 w-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-arena-cyan" />
+                  <span className="pointer-events-none absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-arena-warn" />
+                </div>
+              )}
+              {gun && !isLandscape && (
+                <p className="mt-3 text-center text-sm font-black tracking-[0.2em] text-arena-warn">
+                  ⟳ ROTATE YOUR PHONE SIDEWAYS
+                </p>
+              )}
               {camState !== 'on' ? (
                 <button type="button" onClick={() => void startCamera()} className="clip-tag mt-3 w-full bg-arena-cyan py-3 text-sm font-black tracking-[0.25em] text-black">
-                  {camState === 'requesting' ? 'REQUESTING CAMERA…' : 'ENABLE CAMERA'}
+                  {camState === 'requesting' ? 'REQUESTING CAMERA…' : gun ? 'ENABLE REAR CAMERA' : 'ENABLE CAMERA'}
                 </button>
               ) : (
                 <p className="mt-3 text-sm font-black text-emerald-400">
-                  CAMERA ON{rtcState === 'connected' ? ' · OPPONENT VIDEO LIVE' : opponent ? ' · CONNECTING VIDEO…' : ''}
+                  {gun
+                    ? `REAR CAMERA ON${isLandscape ? ' · LANDSCAPE READY' : ' · ROTATE TO LANDSCAPE'}`
+                    : `CAMERA ON${rtcState === 'connected' ? ' · OPPONENT VIDEO LIVE' : opponent ? ' · CONNECTING VIDEO…' : ''}`}
                 </p>
               )}
               {camState === 'denied' && (
@@ -1111,8 +1336,19 @@ export default function DuelGame() {
       {phase === 'initializing' && (
         <div className="absolute inset-0 grid place-items-center bg-black/60 px-6 text-center">
           <div>
-            <p className="text-[11px] font-bold tracking-mega text-arena-warn">LIVE DUEL</p>
-            <p className="mt-3 text-2xl font-black tracking-wide">INITIALIZING LIVE VIDEO</p>
+            <p className="text-[11px] font-bold tracking-mega text-arena-warn">
+              {gun ? 'GUN DUEL' : 'REMOTE DUEL'}
+            </p>
+            <p className="mt-3 text-2xl font-black tracking-wide">
+              {gun ? 'INITIALIZING GUN CAMERA' : 'INITIALIZING LIVE VIDEO'}
+            </p>
+            {gun && (
+              <div className="mx-auto mt-3 max-w-xs space-y-1 text-left text-sm">
+                <p className="flex justify-between"><span>Rear camera</span><span className={camState === 'on' ? 'font-black text-emerald-400' : 'text-white/70'}>{camState === 'on' ? 'ON' : '…'}</span></p>
+                <p className="flex justify-between"><span>Body tracking</span><span className={poseState === 'ready' ? 'font-black text-emerald-400' : 'text-white/70'}>{poseState === 'ready' ? 'READY' : 'LOADING…'}</span></p>
+                <p className="flex justify-between"><span>Landscape</span><span className={isLandscape ? 'font-black text-emerald-400' : 'font-black text-arena-warn'}>{isLandscape ? 'READY' : 'ROTATE PHONE'}</span></p>
+              </div>
+            )}
             <div className="mx-auto mt-4 max-w-xs space-y-1 text-left text-sm">
               {room.players.map((p) => (
                 <p key={p.id} className="flex justify-between gap-4">
@@ -1133,12 +1369,38 @@ export default function DuelGame() {
                 </button>
               </>
             )}
-            {rtcState === 'failed' && (
+            {!gun && rtcState === 'failed' && (
               <button type="button" onClick={retryVideo} className="clip-tag mt-4 bg-arena-warn px-8 py-3 text-sm font-black tracking-[0.25em] text-black">
                 RETRY VIDEO
               </button>
             )}
-            <p className="mt-4 text-xs text-white/70">Match starts when both live videos connect.</p>
+            {gun && !isLandscape && (
+              <button type="button" onClick={() => void goLandscape()} className="clip-tag mt-4 bg-arena-warn px-8 py-3 text-sm font-black tracking-[0.25em] text-black">
+                GO LANDSCAPE
+              </button>
+            )}
+            <p className="mt-4 text-xs text-white/70">
+              {gun
+                ? 'Face your opponent. Match starts when both guns are ready.'
+                : 'Match starts when both live videos connect.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Gun mode portrait blocker — the phone is a gun, hold it sideways */}
+      {gun && !isLandscape && (phase === 'initializing' || phase === 'playing') && (
+        <div className="absolute inset-0 z-20 grid place-items-center bg-black/85 px-6 text-center">
+          <div>
+            <p className="animate-pulse text-6xl" aria-hidden>⟳</p>
+            <p className="mt-4 text-2xl font-black tracking-[0.15em]">ROTATE YOUR PHONE</p>
+            <p className="mx-auto mt-2 max-w-xs text-sm text-white/70">
+              Gun Duel is played sideways, rear camera facing your opponent —
+              your phone is the gun.
+            </p>
+            <button type="button" onClick={() => void goLandscape()} className="clip-tag mt-5 bg-arena-warn px-8 py-3 text-sm font-black tracking-[0.25em] text-black">
+              GO LANDSCAPE FULLSCREEN
+            </button>
           </div>
         </div>
       )}

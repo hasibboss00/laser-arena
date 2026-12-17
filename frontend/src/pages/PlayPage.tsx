@@ -31,9 +31,9 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
   },
   {
     mode: 'multiplayer',
-    line: 'LIVE DUEL · REAL PERSON',
+    line: 'GUN DUEL · REAL PERSON IN FRONT OF YOU',
     title: 'MULTIPLAYER',
-    detail: 'Live Duel 1v1: your opponent is the real person on live video — aim at their actual body, headshots deal double, hide behind something and you cannot be hit. No robots, no fake walls. Team Arena modes also inside.',
+    detail: 'Gun Duel 1v1: stand facing your opponent, phone sideways like a gun, rear camera on — the person in front of you is the enemy. Aim at their actual body, headshots deal double, they hide or dodge and you miss. No robots, no fake walls.',
     accent: '#f97316',
   },
 ];
@@ -157,20 +157,22 @@ export default function PlayPage() {
 
       {mode === 'multiplayer' && (
         <>
-        <section className="mt-4 border border-arena-warn bg-arena-panel p-5 sm:p-6" aria-label="Live duel">
-          <p className="text-[10px] font-bold tracking-mega text-arena-warn">PRIMARY MODE · 1 VS 1</p>
-          <h2 className="mt-2 text-2xl font-black tracking-wide">LIVE DUEL</h2>
+        <section className="mt-4 border border-arena-warn bg-arena-panel p-5 sm:p-6" aria-label="Gun duel">
+          <p className="text-[10px] font-bold tracking-mega text-arena-warn">PRIMARY MODE · 1 VS 1 · SAME PLACE</p>
+          <h2 className="mt-2 text-2xl font-black tracking-wide">GUN DUEL</h2>
           <p className="mt-2 text-sm leading-relaxed text-arena-muted">
-            Real opponent. Real body. No robots. Your front camera streams live to your
-            opponent and theirs to you — aim at their head, torso, arms or legs. Hide
-            behind something and shots cannot touch you.
+            Your phone is the gun. The person in front of you is the enemy. Stand
+            facing your opponent, hold your phone sideways — rear camera on,
+            crosshair in the centre, move the phone to aim at their real body.
+            Head, torso, arms, legs all count. They hide or dodge, you miss.
+            No robots, no fake walls, nothing is streamed.
           </p>
           <button
             type="button"
-            onClick={() => setPage('duel')}
+            onClick={() => setPage('gunduel')}
             className="clip-tag mt-4 w-full bg-arena-warn py-4 text-sm font-black tracking-[0.25em] text-black transition hover:bg-orange-300 sm:w-auto sm:px-12"
           >
-            ENTER LIVE DUEL
+            ENTER GUN DUEL
           </button>
           <p className="mt-3 flex items-center gap-2 text-sm text-arena-muted">
             <span className={`h-2 w-2 rounded-full ${server.state === 'online' ? 'pulse-dot bg-emerald-400' : 'bg-arena-warn'}`} />
@@ -181,11 +183,26 @@ export default function PlayPage() {
           </p>
         </section>
 
+        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Remote duel">
+          <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">REMOTE DUEL · FRIEND IN ANOTHER PLACE</h2>
+          <p className="mt-2 text-sm text-arena-muted">
+            Front-camera live video duel for a friend who is not with you — their real
+            body fills your screen, aim at head, torso, arms or legs.
+          </p>
+          <button
+            type="button"
+            onClick={() => setPage('duel')}
+            className="mt-4 w-full border border-arena-warn py-3 text-sm font-black tracking-[0.25em] text-arena-warn sm:w-auto sm:px-10"
+          >
+            ENTER REMOTE DUEL
+          </button>
+        </section>
+
         <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team arena">
           <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">TEAM ARENA · AVATAR TEAMS</h2>
           <p className="mt-2 text-sm text-arena-muted">
-            Virtual team battles in the arena / your camera view. The duel above is the
-            real-person mode.
+            Virtual team battles in the arena / your camera view. The duels above are
+            the real-person modes.
           </p>
           <div className="mt-3 grid grid-cols-3 gap-2">
             {([1, 2, 4] as TeamSize[]).map((size) => (

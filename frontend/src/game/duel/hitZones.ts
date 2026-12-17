@@ -118,6 +118,46 @@ export function personVisible(lm: Landmark[] | null | undefined): boolean {
 }
 
 /**
+ * Bounding box (normalized video coords) of the visible body landmarks,
+ * for drawing target brackets around the detected person. Null when no
+ * core landmark is visible. Pad by a fraction of shoulder width so the
+ * brackets sit just outside the body.
+ */
+export function personBox(
+  lm: Landmark[] | null | undefined,
+  aspect: number,
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  if (!lm || lm.length < 29 || !personVisible(lm)) return null;
+  const idx = [
+    LM.nose, LM.leftEar, LM.rightEar,
+    LM.leftShoulder, LM.rightShoulder, LM.leftElbow, LM.rightElbow,
+    LM.leftWrist, LM.rightWrist, LM.leftHip, LM.rightHip,
+    LM.leftKnee, LM.rightKnee, LM.leftAnkle, LM.rightAnkle,
+  ];
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const i of idx) {
+    const p = visible(lm, i);
+    if (!p) continue;
+    x0 = Math.min(x0, p.x);
+    x1 = Math.max(x1, p.x);
+    y0 = Math.min(y0, p.y);
+    y1 = Math.max(y1, p.y);
+  }
+  if (!Number.isFinite(x0)) return null;
+  const padX = (0.18 * shoulderWidth(lm, aspect)) / Math.max(aspect, 0.01);
+  const padY = 0.18 * shoulderWidth(lm, aspect);
+  return {
+    x0: Math.max(0, x0 - padX),
+    y0: Math.max(0, y0 - padY),
+    x1: Math.min(1, x1 + padX),
+    y1: Math.min(1, y1 + padY),
+  };
+}
+
+/**
  * Which body zone (if any) contains `point` (normalized video coords).
  * Priority head > torso > limb where zones overlap. Occluded landmarks
  * (visibility < VISIBILITY_MIN) never produce a hit.

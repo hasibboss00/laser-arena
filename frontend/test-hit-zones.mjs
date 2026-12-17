@@ -5,6 +5,7 @@
 import {
   zoneAtPoint,
   personVisible,
+  personBox,
   screenToVideo,
   videoToScreen,
   LM,
@@ -123,6 +124,82 @@ check('far person: point beside small head misses',
 {
   const v = screenToVideo(160, 120, 640, 480, 640, 480);
   check('exact fit mapping', v.x === 0.25 && v.y === 0.25, JSON.stringify(v));
+}
+
+// --- GUN DUEL: fixed centre crosshair, landscape phone, 1280x720 rear feed ---
+// Person standing centred 2-4m away, full body in a 16:9 frame.
+function makeGunPerson(overrides = {}) {
+  const lm = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, visibility: 0.99 }));
+  const set = (i, x, y, v = 0.99) => { lm[i] = { x, y, visibility: v }; };
+  set(LM.nose, 0.5, 0.14);
+  set(LM.leftEye, 0.485, 0.125);
+  set(LM.rightEye, 0.515, 0.125);
+  set(LM.leftEar, 0.47, 0.13);
+  set(LM.rightEar, 0.53, 0.13);
+  set(LM.leftShoulder, 0.43, 0.28);
+  set(LM.rightShoulder, 0.57, 0.28);
+  set(LM.leftElbow, 0.4, 0.45);
+  set(LM.rightElbow, 0.6, 0.45);
+  set(LM.leftWrist, 0.39, 0.6);
+  set(LM.rightWrist, 0.61, 0.6);
+  set(LM.leftHip, 0.455, 0.55);
+  set(LM.rightHip, 0.545, 0.55);
+  set(LM.leftKnee, 0.45, 0.75);
+  set(LM.rightKnee, 0.55, 0.75);
+  set(LM.leftAnkle, 0.445, 0.95);
+  set(LM.rightAnkle, 0.555, 0.95);
+  for (const [idx, v] of Object.entries(overrides)) lm[Number(idx)] = { ...lm[Number(idx)], ...v };
+  return lm;
+}
+const GUN_ASPECT = 1280 / 720;
+{
+  // Landscape phone box 915x412, video 1280x720: centre crosshair is the
+  // exact video centre regardless of cover cropping.
+  const c = screenToVideo(915 / 2, 412 / 2, 915, 412, 1280, 720);
+  check('gun: centre crosshair -> video centre (landscape crop)',
+    Math.abs(c.x - 0.5) < 1e-9 && Math.abs(c.y - 0.5) < 1e-9, JSON.stringify(c));
+  // Wider-than-16:9 landscape box (e.g. 2400x1080): still centre.
+  const c2 = screenToVideo(1200, 540, 2400, 1080, 1280, 720);
+  check('gun: centre crosshair -> video centre (wide crop)',
+    Math.abs(c2.x - 0.5) < 1e-9 && Math.abs(c2.y - 0.5) < 1e-9, JSON.stringify(c2));
+
+  const gunPerson = makeGunPerson();
+  check('gun: centred person, centre crosshair -> torso',
+    zoneAtPoint(gunPerson, c, GUN_ASPECT) === 'torso');
+  // Aiming the phone up: person shifts down in frame, head at centre.
+  const headCentred = makeGunPerson();
+  headCentred.forEach((p) => { p.y += 0.36; });
+  check('gun: head at centre crosshair -> head',
+    zoneAtPoint(headCentred, c, GUN_ASPECT) === 'head');
+  // Enemy dodged sideways out of the crosshair: centre is empty room.
+  const dodged = makeGunPerson();
+  dodged.forEach((p) => { p.x -= 0.35; });
+  check('gun: enemy dodged aside, centre crosshair misses',
+    zoneAtPoint(dodged, c, GUN_ASPECT) === null);
+  // Enemy ducked behind furniture: torso/legs occluded, centre no damage.
+  const ducked = makeGunPerson({
+    [LM.leftShoulder]: { visibility: 0.1 }, [LM.rightShoulder]: { visibility: 0.1 },
+    [LM.leftHip]: { visibility: 0.1 }, [LM.rightHip]: { visibility: 0.1 },
+    [LM.leftElbow]: { visibility: 0.1 }, [LM.rightElbow]: { visibility: 0.1 },
+    [LM.leftKnee]: { visibility: 0.1 }, [LM.rightKnee]: { visibility: 0.1 },
+  });
+  check('gun: hidden torso at centre crosshair -> no damage',
+    zoneAtPoint(ducked, c, GUN_ASPECT) === null);
+
+  // Target brackets box wraps the visible body, padded, inside frame.
+  const box = personBox(gunPerson, GUN_ASPECT);
+  check('gun: personBox wraps body',
+    box && box.x0 < 0.39 && box.x1 > 0.61 && box.y0 < 0.125 && box.y1 > 0.95
+      && box.x0 >= 0 && box.y1 <= 1,
+    JSON.stringify(box));
+  check('gun: personBox null when fully hidden', personBox(ghost, GUN_ASPECT) === null);
+  check('gun: personBox null with no landmarks', personBox(null, GUN_ASPECT) === null);
+  // Brackets survive the cover-crop screen mapping (corners ordered).
+  const tl = videoToScreen(box.x0, box.y0, 915, 412, 1280, 720);
+  const br = videoToScreen(box.x1, box.y1, 915, 412, 1280, 720);
+  check('gun: bracket corners map ordered on landscape screen',
+    tl.x < br.x && tl.y < br.y && tl.x > 0 && br.x < 915,
+    JSON.stringify({ tl, br }));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

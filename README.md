@@ -55,21 +55,31 @@ capability check and a Normal Mode fallback everywhere else.
   offers PLAY WITHOUT CAMERA — the previous arena view, same room and match.
   Honest camera-based play: no surface tracking or room scanning is claimed
   (devices without ARCore cannot do it).
-- **Phase 4.6 — LIVE DUEL (done, primary multiplayer):** 1v1 against the
-  real person. Each player's FRONT camera streams peer-to-peer (WebRTC,
-  Socket.IO signaling relay, Google STUN, no TURN — same-Wi-Fi fallback copy
-  when ICE fails; audio off) so the opponent's actual body fills your screen.
-  No avatar, no fake walls. On-device pose estimation (MediaPipe Pose
-  Landmarker lite, `@mediapipe/tasks-vision` 1.4.0, WASM+model from public
-  CDN) finds head/torso/limb zones in the opponent's live video; a shot
-  damages only when the crosshair is on a visible body part — occluded
-  landmarks are not hittable, so hiding behind something genuinely protects
-  you. Server fixes damage by zone (head ×2, torso ×1, limbs ×0.6) and
-  validates fire rate/ammo/alive; hit claims originate on the shooter's
-  device (trust-based, rate-capped). Ready handshake waits for both cameras
-  + video connection (20s timeout). Team Arena avatar modes remain as
-  secondary. Verified by backend test (51 checks) and
-  `npx tsx frontend/test-hit-zones.mjs` (26 geometry/mapping checks).
+- **Phase 4.6 — LIVE DUEL (done):** 1v1 against the real person, two
+  variants sharing room code/invite, server damage/score/timer. No avatar,
+  no fake walls. On-device pose estimation (MediaPipe Pose Landmarker lite,
+  `@mediapipe/tasks-vision` 1.4.0, WASM+model from public CDN) finds
+  head/torso/limb zones; a shot damages only when the crosshair is on a
+  visible body part — occluded landmarks are not hittable, so hiding behind
+  something genuinely protects you. Server fixes damage by zone (head ×2,
+  torso ×1, limbs ×0.6) and validates fire rate/ammo/alive; hit claims
+  originate on the shooter's device (trust-based, rate-capped).
+  - **GUN DUEL (primary, co-located):** both players stand facing each other
+    2–4 m apart, phone held sideways like a gun — REAR camera, landscape
+    (fullscreen + orientation lock attempted on start, ROTATE overlay in
+    portrait; iOS has no lock so the prompt is the mechanism), fixed centre
+    crosshair, aim by moving the phone. The person in front of you is the
+    enemy; nothing is streamed. Pose runs on the local rear feed
+    (downscaled to ≤640px wide for inference), target brackets + red
+    crosshair when on body, ENEMY HIDDEN when no body is seen. Ready
+    handshake: rear camera + body tracking + landscape.
+  - **REMOTE DUEL (secondary):** front cameras stream peer-to-peer (WebRTC,
+    Socket.IO signaling relay, Google STUN, no TURN — same-Wi-Fi fallback
+    copy when ICE fails; audio off) so a distant friend's actual body fills
+    your screen; drag/tap crosshair. Ready handshake waits for both cameras
+    + video connection (20s timeout).
+  Team Arena avatar modes remain below both. Verified by backend test
+  (59 checks) and `npx tsx frontend/test-hit-zones.mjs` (36 checks).
 - **Phase 5 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).

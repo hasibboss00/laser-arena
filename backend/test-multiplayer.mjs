@@ -234,6 +234,7 @@ try {
   const e = await connectClient('E');
   const duelCreated = await emitAck(c, 'room:create', { mode: 'duel', callsign: 'CHARLIE' });
   check('duel room created with mode=duel, 1v1', duelCreated.ok && duelCreated.room.mode === 'duel' && duelCreated.room.teamSize === 1, JSON.stringify(duelCreated.room));
+  check('duel without variant defaults to remote', duelCreated.room.variant === 'remote', JSON.stringify(duelCreated.room));
   const duelJoined = await emitAck(d, 'room:join', { code: duelCreated.code, callsign: 'DELTA' });
   check('opponent joins duel, server reports duel mode', duelJoined.ok && duelJoined.room.mode === 'duel' && duelJoined.team === 'B', JSON.stringify(duelJoined));
 
@@ -336,6 +337,44 @@ try {
   c.disconnect();
   d.disconnect();
   e.disconnect();
+
+  // --- GUN DUEL: co-located rear-camera variant, nothing streamed ---
+  const f = await connectClient('F');
+  const g = await connectClient('G');
+  const gunCreated = await emitAck(f, 'room:create', { mode: 'duel', variant: 'gun', callsign: 'FOXTROT' });
+  check('gun duel room created with variant=gun, 1v1',
+    gunCreated.ok && gunCreated.room.mode === 'duel' && gunCreated.room.variant === 'gun' && gunCreated.room.teamSize === 1,
+    JSON.stringify(gunCreated.room));
+  const gunJoined = await emitAck(g, 'room:join', { code: gunCreated.code, callsign: 'GOLF' });
+  check('opponent joins gun duel, server reports variant=gun',
+    gunJoined.ok && gunJoined.room.variant === 'gun' && gunJoined.team === 'B',
+    JSON.stringify(gunJoined.room));
+  const gunSignal = await emitAck(f, 'duel:signal', { kind: 'offer', data: { type: 'offer', sdp: 'x' } });
+  check('signaling in a gun room rejected (nothing streamed)',
+    gunSignal.ok === false && /REMOTE/.test(gunSignal.error), JSON.stringify(gunSignal));
+  const gunInit = waitEvent(f, 'room:state', 5000, (st) => st.phase === 'initializing');
+  const gunStart = await emitAck(f, 'match:start', {});
+  check('gun duel host start accepted', gunStart.ok === true, JSON.stringify(gunStart));
+  await gunInit;
+  const gunStarted = waitEvent(f, 'match:started', 8000);
+  f.emit('match:ready', { camera: true });
+  g.emit('match:ready', { camera: true });
+  await gunStarted;
+  check('gun duel starts when both guns ready', true);
+  await sleep(2300); // spawn shields expire
+  const gunHead = waitEvent(f, 'duel:shot', 5000, (sh) => sh.shooterId === gunCreated.playerId);
+  f.emit('duel:shoot', { weapon: 'pulse', zone: 'head' });
+  const gunHeadShot = await gunHead;
+  check('gun headshot damage = 68, target health 32',
+    gunHeadShot.damage === 68 && gunHeadShot.targetHealth === 32, JSON.stringify(gunHeadShot));
+  await sleep(250);
+  const gunMiss = waitEvent(f, 'duel:shot', 5000, (sh) => sh.zone === null);
+  f.emit('duel:shoot', { weapon: 'pulse', zone: null });
+  const gunMissShot = await gunMiss;
+  check('gun miss (enemy hidden/dodged) deals no damage',
+    gunMissShot.damage === 0 && gunMissShot.targetHealth === 32, JSON.stringify(gunMissShot));
+  f.disconnect();
+  g.disconnect();
 
   // --- host leaves -> promotion ---
   const promoted = waitEvent(b2, 'room:state', 5000, (s) => s.hostId === joined.playerId);

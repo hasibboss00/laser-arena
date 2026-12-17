@@ -4,8 +4,13 @@ import type { TeamSize, WeaponId } from '../stores/useGameStore';
 /** Wire types for the LASER ARENA multiplayer protocol (backend/src/server/multiplayer.ts). */
 
 export type Team = 'A' | 'B';
-/** team = avatar team modes; duel = 1v1 live-person video duel. */
+/** team = avatar team modes; duel = 1v1 live-person duel. */
 export type RoomMode = 'team' | 'duel';
+/**
+ * gun = co-located rear-camera duel, phone is the gun, real opponent in
+ * front, nothing streamed. remote = front-camera WebRTC video duel.
+ */
+export type DuelVariant = 'gun' | 'remote';
 export type DuelZone = 'head' | 'torso' | 'limb';
 export type RoomPhase = 'lobby' | 'initializing' | 'playing' | 'ended';
 
@@ -29,6 +34,7 @@ export interface RoomPlayer {
 export interface RoomState {
   code: string;
   mode: RoomMode;
+  variant: DuelVariant | null;
   teamSize: TeamSize;
   phase: RoomPhase;
   hostId: string;
@@ -162,6 +168,8 @@ export function clearSession() {
   } catch { /* private mode */ }
 }
 
-export function inviteLink(code: string, duel = false): string {
-  return `${window.location.origin}${window.location.pathname}?room=${code}${duel ? '&duel=1' : ''}`;
+export function inviteLink(code: string, duel: boolean | DuelVariant = false): string {
+  const variant = duel === true ? 'remote' : duel;
+  const suffix = variant ? `&duel=1${variant === 'gun' ? '&gun=1' : ''}` : '';
+  return `${window.location.origin}${window.location.pathname}?room=${code}${suffix}`;
 }

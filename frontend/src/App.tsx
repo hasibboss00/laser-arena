@@ -16,10 +16,12 @@ export default function App() {
   // Invite links land straight in multiplayer with the room code prefilled.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('room')) setPage(params.get('duel') ? 'duel' : 'multiplayer');
+    if (params.get('room')) {
+      setPage(params.get('gun') ? 'gunduel' : params.get('duel') ? 'duel' : 'multiplayer');
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  if (page === 'game' || page === 'camera' || page === 'multiplayer' || page === 'duel') {
+  if (page === 'game' || page === 'camera' || page === 'multiplayer' || page === 'duel' || page === 'gunduel') {
     return (
       <Suspense
         fallback={
@@ -28,7 +30,7 @@ export default function App() {
           </div>
         }
       >
-        {page === 'game' ? <ArenaGame /> : page === 'camera' ? <CameraGame /> : page === 'duel' ? <DuelGame /> : <MultiplayerGame />}
+        {page === 'game' ? <ArenaGame /> : page === 'camera' ? <CameraGame /> : page === 'duel' ? <DuelGame variant="remote" /> : page === 'gunduel' ? <DuelGame variant="gun" /> : <MultiplayerGame />}
       </Suspense>
     );
   }

@@ -53,8 +53,14 @@ const WEAPONS = {
 type WeaponId = keyof typeof WEAPONS;
 
 type Team = 'A' | 'B';
-/** team = avatar arena/camera teams; duel = 1v1 live-person video duel. */
+/** team = avatar arena/camera teams; duel = 1v1 live-person duel. */
 type RoomMode = 'team' | 'duel';
+/**
+ * Duel variant: 'gun' = co-located, rear camera, phone is the gun, the real
+ * opponent stands in front (no video streaming); 'remote' = front-camera
+ * WebRTC video duel for friends in different places. Null for team rooms.
+ */
+type DuelVariant = 'gun' | 'remote';
 /** Body zones claimed by the shooter's on-device pose detection (duel). */
 type DuelZone = 'head' | 'torso' | 'limb';
 const DUEL_ZONE_MULT: Record<DuelZone, number> = { head: 2, torso: 1, limb: 0.6 };
@@ -93,6 +99,7 @@ interface Player {
 interface Room {
   code: string;
   mode: RoomMode;
+  variant: DuelVariant | null;
   teamSize: 1 | 2 | 4;
   phase: Phase;
   hostId: string;
@@ -160,6 +167,7 @@ function roomState(room: Room) {
   return {
     code: room.code,
     mode: room.mode,
+    variant: room.variant,
     teamSize: room.teamSize,
     phase: room.phase,
     hostId: room.hostId,
@@ -458,12 +466,17 @@ export function attachMultiplayer(io: Server) {
       return player;
     }
 
-    socket.on('room:create', (payload: { size?: number; callsign?: string; mode?: string }, ack?: Ack) => {
+    socket.on('room:create', (payload: { size?: number; callsign?: string; mode?: string; variant?: string }, ack?: Ack) => {
       const mode: RoomMode = payload?.mode === 'duel' ? 'duel' : 'team';
+      // Duel rooms default to the remote video variant for older clients;
+      // gun rooms must ask for it explicitly.
+      const variant: DuelVariant | null =
+        mode === 'duel' ? (payload?.variant === 'gun' ? 'gun' : 'remote') : null;
       const size = mode === 'duel' ? 1 : payload?.size === 1 || payload?.size === 4 ? payload.size : 2;
       const room: Room = {
         code: makeCode(),
         mode,
+        variant,
         teamSize: size,
         phase: 'lobby',
         hostId: '',
@@ -737,11 +750,15 @@ export function attachMultiplayer(io: Server) {
     });
 
 
-    // LIVE DUEL WebRTC signaling relay: only between the two players of a
-    // duel room. The server never sees or stores the video itself.
+    // REMOTE DUEL WebRTC signaling relay: only between the two players of a
+    // remote-variant duel room (gun duels stream nothing — the opponent is
+    // physically in front of you). The server never sees the video itself.
     socket.on('duel:signal', (payload: { kind?: string; data?: unknown }, ack?: Ack) => {
       if (!myRoom || !me) { ack?.({ ok: false, error: 'NOT IN A ROOM' }); return; }
-      if (myRoom.mode !== 'duel') { ack?.({ ok: false, error: 'NOT A DUEL ROOM' }); return; }
+      if (myRoom.mode !== 'duel' || myRoom.variant !== 'remote') {
+        ack?.({ ok: false, error: 'NOT A REMOTE DUEL ROOM' });
+        return;
+      }
       const kind = payload?.kind;
       if (kind !== 'offer' && kind !== 'answer' && kind !== 'ice' && kind !== 'restart') {
         ack?.({ ok: false, error: 'BAD SIGNAL' });
