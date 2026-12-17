@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
+import { attachMultiplayer, roomCount } from './multiplayer.js';
 
 const port = Number(process.env.PORT ?? 4000);
 const allowedOrigins = (process.env.CLIENT_ORIGIN ?? 'http://localhost:5173')
@@ -34,8 +35,10 @@ app.get('/health', (_req, res) => {
 });
 
 app.get('/api/status', (_req, res) => {
-  res.json({ ok: true, playersOnline: io.engine.clientsCount, rooms: 0 });
+  res.json({ ok: true, playersOnline: io.engine.clientsCount, rooms: roomCount() });
 });
+
+attachMultiplayer(io);
 
 io.on('connection', (socket) => {
   socket.emit('server:ready', { id: socket.id, playersOnline: io.engine.clientsCount });

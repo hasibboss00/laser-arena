@@ -1,4 +1,4 @@
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, useEffect } from 'react';
 import TopNav from './components/TopNav';
 import HomePage from './pages/HomePage';
 import PlayPage from './pages/PlayPage';
@@ -7,10 +7,17 @@ import { useGameStore } from './stores/useGameStore';
 
 const ArenaGame = lazy(() => import('./game/ArenaGame'));
 const CameraGame = lazy(() => import('./game/CameraGame'));
+const MultiplayerGame = lazy(() => import('./game/MultiplayerGame'));
 
 export default function App() {
   const page = useGameStore((s) => s.page);
-  if (page === 'game' || page === 'camera') {
+  const setPage = useGameStore((s) => s.setPage);
+  // Invite links land straight in multiplayer with the room code prefilled.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('room')) setPage('multiplayer');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (page === 'game' || page === 'camera' || page === 'multiplayer') {
     return (
       <Suspense
         fallback={
@@ -19,7 +26,7 @@ export default function App() {
           </div>
         }
       >
-        {page === 'game' ? <ArenaGame /> : <CameraGame />}
+        {page === 'game' ? <ArenaGame /> : page === 'camera' ? <CameraGame /> : <MultiplayerGame />}
       </Suspense>
     );
   }

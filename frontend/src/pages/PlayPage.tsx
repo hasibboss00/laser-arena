@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useGameStore, type Difficulty, type GameMode, type WeaponId } from '../stores/useGameStore';
+import { useGameStore, type Difficulty, type GameMode, type TeamSize, type WeaponId } from '../stores/useGameStore';
 import { detectCapabilities, type DeviceCapabilities } from '../services/capabilities';
 import { checkServer, type ServerStatus } from '../services/serverStatus';
 
@@ -33,7 +33,7 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
     mode: 'multiplayer',
     line: 'ONLINE TEAMS',
     title: 'MULTIPLAYER',
-    detail: 'Real rooms with real players. Pick your team size below.',
+    detail: 'Real online rooms with real players — create a room, share the code, and fight team vs team in the arena. No bots.',
     accent: '#f97316',
   },
 ];
@@ -47,9 +47,9 @@ export default function PlayPage() {
   const setWeapon = useGameStore((s) => s.setWeapon);
   const setPage = useGameStore((s) => s.setPage);
   const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
-  const [teamSize, setTeamSize] = useState<1 | 2 | 4>(2);
+  const teamSize = useGameStore((s) => s.teamSize);
+  const setTeamSize = useGameStore((s) => s.setTeamSize);
   const [server, setServer] = useState<ServerStatus>({ state: 'checking' });
-  const [notice, setNotice] = useState('');
 
   useEffect(() => {
     let alive = true;
@@ -70,11 +70,7 @@ export default function PlayPage() {
     } else if (mode === 'arena') {
       setPage('game');
     } else {
-      setNotice(
-        `Online ${teamSize} VS ${teamSize} rooms are opening next. The server is ${
-          server.state === 'online' ? 'online and ready' : 'waking up'
-        } — Single Mode and Arena Practice are playable right now, with no fake players.`,
-      );
+      setPage('multiplayer');
     }
   }
 
@@ -91,10 +87,7 @@ export default function PlayPage() {
           <button
             key={m.mode}
             type="button"
-            onClick={() => {
-              setMode(m.mode);
-              setNotice('');
-            }}
+            onClick={() => setMode(m.mode)}
             className={`clip-tag border bg-arena-panel p-5 text-left transition ${
               mode === m.mode ? 'border-arena-cyan' : 'border-arena-line hover:border-arena-muted'
             }`}
@@ -105,14 +98,15 @@ export default function PlayPage() {
             <p className="mt-4 text-[12px] font-bold tracking-[0.2em]">
               {m.mode === 'single' && (caps ? (caps.cameraApi ? 'CAMERA AVAILABLE' : 'NO CAMERA — ARENA FALLBACK') : 'CHECKING DEVICE…')}
               {m.mode === 'arena' && (caps ? (caps.webgl ? 'READY ON THIS DEVICE' : 'WEBGL NOT AVAILABLE') : 'CHECKING DEVICE…')}
-              {m.mode === 'multiplayer' && 'ROOMS OPENING NEXT'}
+              {m.mode === 'multiplayer' && (server.state === 'online' ? `SERVER ONLINE · ${server.playersOnline} CONNECTED` : 'CREATE OR JOIN A ROOM')}
             </p>
           </button>
         ))}
       </div>
 
-      {mode !== 'multiplayer' && (
-        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Difficulty and weapon">
+      <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Difficulty and weapon">
+        {mode !== 'multiplayer' && (
+          <>
           <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">DIFFICULTY</h2>
           <div className="mt-3 grid grid-cols-3 gap-2">
             {(['easy', 'normal', 'hard'] as Difficulty[]).map((d) => (
@@ -135,7 +129,9 @@ export default function PlayPage() {
             {difficulty === 'normal' && 'Balanced squad tactics with flanking and suppression.'}
             {difficulty === 'hard' && 'Fast reactions, sharper bursts, more attackers, frequent drone.'}
           </p>
-          <h2 className="mt-6 text-[11px] font-bold tracking-mega text-arena-muted">WEAPON</h2>
+          </>
+        )}
+          <h2 className={`${mode !== 'multiplayer' ? 'mt-6' : ''} text-[11px] font-bold tracking-mega text-arena-muted`}>WEAPON</h2>
           <div className="mt-3 grid grid-cols-2 gap-2">
             {([
               { id: 'pulse' as WeaponId, name: 'PULSE RIFLE', detail: '12 rounds · heavy hits · balanced' },
@@ -157,14 +153,13 @@ export default function PlayPage() {
             ))}
           </div>
           <p className="mt-2 text-xs text-arena-muted">Switch weapons mid-match with the WEAPON button (or Q on desktop).</p>
-        </section>
-      )}
+      </section>
 
       {mode === 'multiplayer' && (
         <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team size">
           <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">TEAM SIZE</h2>
           <div className="mt-3 grid grid-cols-3 gap-2">
-            {([1, 2, 4] as const).map((size) => (
+            {([1, 2, 4] as TeamSize[]).map((size) => (
               <button
                 key={size}
                 type="button"
@@ -182,9 +177,9 @@ export default function PlayPage() {
           <p className="mt-3 flex items-center gap-2 text-sm text-arena-muted">
             <span className={`h-2 w-2 rounded-full ${server.state === 'online' ? 'pulse-dot bg-emerald-400' : 'bg-arena-warn'}`} />
             {server.state === 'checking' && 'Checking multiplayer server…'}
-            {server.state === 'online' && `Server online · ${server.playersOnline} connected · rooms opening next`}
-            {server.state === 'offline' && 'Server waking up (free hosting sleeps when idle) · rooms opening next'}
-            {server.state === 'not-configured' && 'Server not connected in this build · rooms opening next'}
+            {server.state === 'online' && `Server online · ${server.playersOnline} connected`}
+            {server.state === 'offline' && 'Server waking up — free hosting sleeps when idle, first connection can take up to a minute'}
+            {server.state === 'not-configured' && 'Server not connected in this build'}
           </p>
         </section>
       )}
@@ -217,21 +212,6 @@ export default function PlayPage() {
         {mode === 'arena' && 'ENTER ARENA PRACTICE'}
         {mode === 'multiplayer' && `PLAY ${teamSize} VS ${teamSize}`}
       </button>
-      {notice && (
-        <p className="mt-4 border border-arena-line bg-arena-panel p-4 text-sm text-arena-muted" role="status">
-          {notice}{' '}
-          <button
-            type="button"
-            className="font-bold text-arena-cyan"
-            onClick={() => {
-              setMode('single');
-              setNotice('');
-            }}
-          >
-            Play Single Mode now
-          </button>
-        </p>
-      )}
     </main>
   );
 }

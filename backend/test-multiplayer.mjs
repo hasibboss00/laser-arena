@@ -1,0 +1,210 @@
+/**
+ * Real two-client multiplayer test: boots the built backend, connects two
+ * socket.io clients, and plays a scripted 1v1 — wrong-code rejection,
+ * host-only start, cover blocking shots, elimination + scoring, respawn,
+ * disconnect/reconnect with token, timer end, play-again, host promotion.
+ *
+ * Run: npm run build (root) && npm run test:multiplayer -w backend
+ */
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { io } from 'socket.io-client';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PORT = 4107;
+const URL = `http://127.0.0.1:${PORT}`;
+
+let passed = 0;
+let failed = 0;
+function check(name, cond, extra = '') {
+  if (cond) {
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } else {
+    failed++;
+    console.log(`  FAIL  ${name} ${extra}`);
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function waitEvent(socket, event, timeout = 8000, pred = () => true) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off(event, handler);
+      reject(new Error(`timeout waiting for ${event}`));
+    }, timeout);
+    function handler(data) {
+      if (!pred(data)) return;
+      clearTimeout(timer);
+      socket.off(event, handler);
+      resolve(data);
+    }
+    socket.on(event, handler);
+  });
+}
+
+function emitAck(socket, event, payload) {
+  return new Promise((resolve) => socket.emit(event, payload, resolve));
+}
+
+async function connectClient(name) {
+  const socket = io(URL, { transports: ['websocket'], reconnection: false });
+  await waitEvent(socket, 'connect', 10000);
+  socket.data = { name };
+  return socket;
+}
+
+/** Walk a client from its current pos to (tx,tz) in speed-legal steps. */
+async function walkTo(socket, from, tx, tz) {
+  let { x, z } = from;
+  while (Math.hypot(tx - x, tz - z) > 0.05) {
+    const d = Math.hypot(tx - x, tz - z);
+    const step = Math.min(0.32, d);
+    x += ((tx - x) / d) * step;
+    z += ((tz - z) / d) * step;
+    socket.emit('player:move', { x, z, yaw: 0, pitch: 0 });
+    await sleep(50);
+  }
+  return { x, z };
+}
+
+function shootAt(socket, fromEye, targetChest) {
+  const dir = [
+    targetChest[0] - fromEye[0],
+    targetChest[1] - fromEye[1],
+    targetChest[2] - fromEye[2],
+  ];
+  socket.emit('player:shoot', { weapon: 'pulse', origin: fromEye, dir });
+}
+
+const server = spawn('node', [path.join(here, 'dist/server/index.js')], {
+  env: { ...process.env, PORT: String(PORT), MATCH_SECONDS: '30', CLIENT_ORIGIN: 'http://localhost:5173' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
+
+try {
+  // wait for health
+  let health = null;
+  for (let i = 0; i < 50 && !health; i++) {
+    try {
+      const res = await fetch(`${URL}/health`);
+      if (res.ok) health = await res.json();
+    } catch { /* not up yet */ }
+    if (!health) await sleep(200);
+  }
+  check('backend boots, /health ok', Boolean(health?.ok), JSON.stringify(health));
+
+  const a = await connectClient('A');
+  const b = await connectClient('B');
+
+  const created = await emitAck(a, 'room:create', { size: 1, callsign: 'ALPHA' });
+  check('A creates 1v1 room, gets 6-char code', created.ok && /^[A-Z2-9]{6}$/.test(created.code), JSON.stringify(created));
+  check('host is on team A', created.team === 'A');
+  const code = created.code;
+
+  const wrong = await emitAck(b, 'room:join', { code: 'ZZZZZZ', callsign: 'BRAVO' });
+  check('wrong-code join rejected', wrong.ok === false && /NOT FOUND/.test(wrong.error), JSON.stringify(wrong));
+
+  const joined = await emitAck(b, 'room:join', { code, callsign: 'BRAVO' });
+  check('B joins by code', joined.ok === true, JSON.stringify(joined));
+  check('B auto-balanced to team B', joined.team === 'B');
+  check('room lists both real players', joined.room.players.length === 2);
+
+  const bStart = await emitAck(b, 'match:start', {});
+  check('non-host cannot start', bStart.ok === false && /HOST/.test(bStart.error), JSON.stringify(bStart));
+
+  const startedA = waitEvent(a, 'match:started');
+  const aStart = await emitAck(a, 'match:start', {});
+  check('host starts match', aStart.ok === true, JSON.stringify(aStart));
+  await startedA;
+
+  const snap1 = await waitEvent(a, 'match:snapshot', 5000, (s) => s.players.length === 2);
+  const pa = snap1.players.find((p) => p.id === created.playerId);
+  const pb = snap1.players.find((p) => p.id === joined.playerId);
+  check('snapshot has both players alive at spawns', Boolean(pa?.alive && pb?.alive), JSON.stringify(snap1.players));
+  check('spawns on opposite ends', pa.z > 10 && pb.z < -10, `A z=${pa.z} B z=${pb.z}`);
+
+  // --- cover blocks shots: B walks behind the tall cover at (-5.5, 3.5) ---
+  await sleep(2300); // let spawn shields expire
+  let bPos = await walkTo(b, { x: pb.x, z: pb.z }, -5.5, 0);
+  const aEye = [pa.x, 1.62, pa.z];
+  const shotBlocked = waitEvent(a, 'match:shot', 5000, (s) => s.shooterId === created.playerId);
+  shootAt(a, aEye, [bPos.x, 1.2, bPos.z]);
+  const blocked = await shotBlocked;
+  check('tall cover blocks the shot (no hit)', blocked.hitId === null, JSON.stringify(blocked));
+  const snapBlocked = await waitEvent(a, 'match:snapshot', 5000);
+  const pbAfterBlock = snapBlocked.players.find((p) => p.id === joined.playerId);
+  check('B took no damage behind cover', pbAfterBlock.health === 100, `health=${pbAfterBlock.health}`);
+
+  // --- B returns to the open lane; A eliminates B with 3 pulse hits ---
+  bPos = await walkTo(b, bPos, pb.x, pb.z);
+  const bHits = [];
+  b.on('match:hit', (h) => bHits.push(h));
+  const elimEvent = waitEvent(a, 'match:elimination', 8000);
+  for (let i = 0; i < 3; i++) {
+    shootAt(a, aEye, [bPos.x, 1.2, bPos.z]);
+    await sleep(280);
+  }
+  const elim = await elimEvent;
+  check('elimination event: ALPHA eliminated BRAVO', elim.killerName === 'ALPHA' && elim.victimName === 'BRAVO', JSON.stringify(elim));
+  check('team A score = 3 hits + elimination = 130', elim.teamScores.A === 130, JSON.stringify(elim.teamScores));
+  check('B received 3 server hit events (66/32/0 health)',
+    bHits.length === 3 && bHits[0].health === 66 && bHits[1].health === 32 && bHits[2].health === 0 && bHits[2].eliminated,
+    JSON.stringify(bHits));
+
+  const snapDead = await waitEvent(a, 'match:snapshot', 5000,
+    (s) => s.players.find((p) => p.id === joined.playerId)?.alive === false);
+  check('snapshot shows B dead', Boolean(snapDead));
+
+  const respawn = await waitEvent(b, 'match:respawn', 6000, (r) => r.playerId === joined.playerId);
+  check('B respawns at team spawn after ~2s', respawn.z < -10, JSON.stringify(respawn));
+  const snapAlive = await waitEvent(a, 'match:snapshot', 5000,
+    (s) => s.players.find((p) => p.id === joined.playerId)?.alive === true);
+  check('snapshot shows B alive again with shield',
+    snapAlive.players.find((p) => p.id === joined.playerId).shield === true);
+
+  // --- disconnect + reconnect with token keeps identity/team ---
+  b.disconnect();
+  await sleep(400);
+  const b2 = await connectClient('B2');
+  const rejoined = await emitAck(b2, 'room:rejoin', { code, token: joined.token });
+  check('B rejoins with session token, same player id + team',
+    rejoined.ok && rejoined.playerId === joined.playerId && rejoined.team === 'B',
+    JSON.stringify(rejoined));
+
+  const badRejoin = await emitAck(b2, 'room:rejoin', { code, token: 'deadbeef' });
+  check('bad token rejoin rejected', badRejoin.ok === false);
+
+  // --- timer end: A leads 130-0, winner A ---
+  console.log('  … waiting for the 30s test match timer to end');
+  const end = await waitEvent(a, 'match:end', 40000);
+  check('match ends on timer, winner is team A', end.winner === 'A', JSON.stringify(end.teamScores));
+  const alphaStats = end.players.find((p) => p.id === created.playerId);
+  check('final stats: ALPHA 1 elim, 130 score', alphaStats.eliminations === 1 && alphaStats.score === 130, JSON.stringify(alphaStats));
+
+  // --- play again returns room to lobby, scores reset ---
+  const againState = waitEvent(b2, 'room:state', 5000, (s) => s.phase === 'lobby');
+  const again = await emitAck(a, 'room:again', {});
+  check('host PLAY AGAIN accepted', again.ok === true, JSON.stringify(again));
+  const lobby = await againState;
+  check('room back in lobby, scores reset', lobby.teamScores.A === 0 && lobby.teamScores.B === 0);
+
+  // --- host leaves -> promotion ---
+  const promoted = waitEvent(b2, 'room:state', 5000, (s) => s.hostId === joined.playerId);
+  a.emit('room:leave');
+  const afterLeave = await promoted;
+  check('host promoted to B after A leaves', afterLeave.players.length === 1 && afterLeave.players[0].host === true);
+
+  b2.disconnect();
+  a.disconnect();
+} catch (err) {
+  failed++;
+  console.log(`  FAIL  unexpected error: ${err.message}`);
+} finally {
+  server.kill('SIGTERM');
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

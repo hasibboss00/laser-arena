@@ -25,10 +25,21 @@ capability check and a Normal Mode fallback everywhere else.
     audio, health/score/timer HUD, 3:00 match — reach 1000 points to win
     (hit +10, elimination +100) — results screen and real stats recorded once
     to the guest profile.
-- **Phase 3 — Multiplayer (next):** 1 VS 1, 2 VS 2 and 4 VS 4 online rooms
-  with codes, teams and server-authoritative combat. Mode select already
-  shows the three sizes with an honest "rooms opening next" state and live
-  server status — no fake matches or players.
+- **Phase 3 — Tactical upgrade (done):** camera-mode battlefield setup
+  (player-placed virtual cover + entry points, or AUTO-SETUP), FSM squad AI
+  (defender/suppressor/flanker: enter, seek cover, peek-burst, flank, retreat),
+  attack drone with charge telegraph, EASY/NORMAL/HARD difficulty, Pulse Rifle
+  + Rapid Blaster. Arena Practice uses the same AI.
+- **Phase 4 — Multiplayer (done):** real 1 VS 1, 2 VS 2 and 4 VS 4 online
+  rooms. Host creates a room and shares a 6-character code or invite link
+  (`?room=CODE`); teams auto-balance and the host can start as soon as both
+  teams have one player (rooms need not be full; late joiners drop into the
+  match). Server-authoritative health/damage/score (hit +10, elimination +100,
+  first team to 1000 or highest score at 3:00), cover blocks shots on the
+  server, respawn with shield, 30s reconnect grace via session token, host
+  promotion. No bots or fake players. Verified by
+  `npm run test:multiplayer -w backend` (two real socket clients play a
+  scripted 1v1 against the built server).
 - **Phase 5 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).

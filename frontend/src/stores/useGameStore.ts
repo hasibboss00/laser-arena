@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings' | 'game' | 'camera';
+export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings' | 'game' | 'camera' | 'multiplayer';
+export type TeamSize = 1 | 2 | 4;
 
 export interface MatchResult {
   eliminations: number;
@@ -38,6 +39,7 @@ interface GameState {
   sensitivity: number;
   difficulty: Difficulty;
   weapon: WeaponId;
+  teamSize: TeamSize;
   stats: PlayerStats;
   setPage: (page: Page) => void;
   setMode: (mode: GameMode) => void;
@@ -49,6 +51,7 @@ interface GameState {
   setSensitivity: (value: number) => void;
   setDifficulty: (difficulty: Difficulty) => void;
   setWeapon: (weapon: WeaponId) => void;
+  setTeamSize: (teamSize: TeamSize) => void;
   resetProfile: () => void;
   recordMatch: (result: MatchResult) => void;
 }
@@ -90,6 +93,7 @@ export const useGameStore = create<GameState>()(
       sensitivity: 50,
       difficulty: 'normal',
       weapon: 'pulse',
+      teamSize: 2,
       stats: emptyStats,
       setPage: (page) => set({ page }),
       setMode: (mode) => set({ mode }),
@@ -101,6 +105,7 @@ export const useGameStore = create<GameState>()(
       setSensitivity: (sensitivity) => set({ sensitivity }),
       setDifficulty: (difficulty) => set({ difficulty }),
       setWeapon: (weapon) => set({ weapon }),
+      setTeamSize: (teamSize) => set({ teamSize }),
       resetProfile: () => set({ username: guestName(), stats: emptyStats }),
       recordMatch: (result) =>
         set((state) => ({
@@ -137,6 +142,7 @@ export const useGameStore = create<GameState>()(
         sensitivity: state.sensitivity,
         difficulty: state.difficulty,
         weapon: state.weapon,
+        teamSize: state.teamSize,
         stats: state.stats,
       }),
     },

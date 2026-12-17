@@ -5,17 +5,17 @@ import { GameAudio } from './audio';
 import { DIFFICULTY, ROLES, WEAPONS, angleDiff, panFor, type EnemyRole } from './tactical';
 import type { WeaponId } from '../stores/useGameStore';
 
-const ARENA_HALF = 14;
-const PLAYER_RADIUS = 0.42;
-const EYE = 1.62;
+export const ARENA_HALF = 14;
+export const PLAYER_RADIUS = 0.42;
+export const EYE = 1.62;
 const MATCH_SECONDS = 180;
 const WIN_SCORE = 1000;
 const ENEMY_COUNT = 5;
 
-interface Collider { minX: number; maxX: number; minZ: number; maxZ: number; top: number }
+export interface Collider { minX: number; maxX: number; minZ: number; maxZ: number; top: number }
 interface CoverDef { x: number; z: number; w: number; d: number; h: number; color: number }
 
-const COVERS: CoverDef[] = [
+export const COVERS: CoverDef[] = [
   { x: 0, z: 0, w: 3.2, d: 1.1, h: 1.15, color: 0x1a2431 },
   { x: -5.5, z: 3.5, w: 1.1, d: 3.4, h: 2.2, color: 0x141c26 },
   { x: 5.5, z: 3.5, w: 1.1, d: 3.4, h: 2.2, color: 0x141c26 },
@@ -105,14 +105,14 @@ interface Results {
   xp: number;
 }
 
-function collidersFromCovers(): Collider[] {
+export function collidersFromCovers(): Collider[] {
   return COVERS.map((c) => ({
     minX: c.x - c.w / 2, maxX: c.x + c.w / 2,
     minZ: c.z - c.d / 2, maxZ: c.z + c.d / 2, top: c.h,
   }));
 }
 
-function pushOut(pos: THREE.Vector3, radius: number, colliders: Collider[]) {
+export function pushOut(pos: THREE.Vector3, radius: number, colliders: Collider[]) {
   for (const c of colliders) {
     const cx = Math.max(c.minX, Math.min(c.maxX, pos.x));
     const cz = Math.max(c.minZ, Math.min(c.maxZ, pos.z));
@@ -174,7 +174,7 @@ function hasLineOfSight(a: THREE.Vector3, b: THREE.Vector3, colliders: Collider[
   return true;
 }
 
-function buildArena(scene: THREE.Scene, shadows: boolean): THREE.Mesh[] {
+export function buildArena(scene: THREE.Scene, shadows: boolean): THREE.Mesh[] {
   const blockers: THREE.Mesh[] = [];
   const floorMat = new THREE.MeshStandardMaterial({ color: 0x0b1017, metalness: 0.45, roughness: 0.65 });
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(ARENA_HALF * 2, ARENA_HALF * 2), floorMat);
