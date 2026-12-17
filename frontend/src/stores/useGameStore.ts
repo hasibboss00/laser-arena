@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings' | 'game' | 'camera' | 'multiplayer';
+export type Page = 'home' | 'play' | 'friends' | 'leaderboard' | 'profile' | 'settings' | 'game' | 'camera' | 'multiplayer' | 'duel';
 export type TeamSize = 1 | 2 | 4;
 
 export interface MatchResult {

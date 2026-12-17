@@ -38,6 +38,8 @@ const RECONNECT_GRACE_MS = 30_000;
 // Camera-session setup window after host start: match begins when every
 // connected player reports ready, or when this deadline passes.
 const INIT_MS = Number(process.env.INIT_MS ?? 15_000);
+// LIVE DUEL setup: both front cameras + WebRTC video need longer to connect.
+const DUEL_INIT_MS = Number(process.env.DUEL_INIT_MS ?? 20_000);
 const SNAPSHOT_MS = 66; // ~15 Hz
 const MAX_SPEED = 9; // sprint is 7.2 m/s client-side; loose cap, no rubber-banding
 const PLAYER_RADIUS = 0.45;
@@ -51,6 +53,11 @@ const WEAPONS = {
 type WeaponId = keyof typeof WEAPONS;
 
 type Team = 'A' | 'B';
+/** team = avatar arena/camera teams; duel = 1v1 live-person video duel. */
+type RoomMode = 'team' | 'duel';
+/** Body zones claimed by the shooter's on-device pose detection (duel). */
+type DuelZone = 'head' | 'torso' | 'limb';
+const DUEL_ZONE_MULT: Record<DuelZone, number> = { head: 2, torso: 1, limb: 0.6 };
 type Phase = 'lobby' | 'initializing' | 'playing' | 'ended';
 
 interface Player {
@@ -85,6 +92,7 @@ interface Player {
 
 interface Room {
   code: string;
+  mode: RoomMode;
   teamSize: 1 | 2 | 4;
   phase: Phase;
   hostId: string;
@@ -140,6 +148,8 @@ function publicPlayer(p: Player, room: Room) {
     connected: p.connected,
     ready: p.ready,
     camera: p.camera,
+    health: Math.max(0, Math.ceil(p.health)),
+    alive: p.alive,
     score: p.score,
     eliminations: p.eliminations,
     deaths: p.deaths,
@@ -149,6 +159,7 @@ function publicPlayer(p: Player, room: Room) {
 function roomState(room: Room) {
   return {
     code: room.code,
+    mode: room.mode,
     teamSize: room.teamSize,
     phase: room.phase,
     hostId: room.hostId,
@@ -214,7 +225,7 @@ function startInitializing(io: Server, room: Room) {
   room.phase = 'initializing';
   room.winner = null;
   room.teamScores = { A: 0, B: 0 };
-  room.initEndsAt = now + INIT_MS;
+  room.initEndsAt = now + (room.mode === 'duel' ? DUEL_INIT_MS : INIT_MS);
   for (const p of room.players.values()) {
     p.score = 0;
     p.eliminations = 0;
@@ -447,10 +458,12 @@ export function attachMultiplayer(io: Server) {
       return player;
     }
 
-    socket.on('room:create', (payload: { size?: number; callsign?: string }, ack?: Ack) => {
-      const size = payload?.size === 1 || payload?.size === 4 ? payload.size : 2;
+    socket.on('room:create', (payload: { size?: number; callsign?: string; mode?: string }, ack?: Ack) => {
+      const mode: RoomMode = payload?.mode === 'duel' ? 'duel' : 'team';
+      const size = mode === 'duel' ? 1 : payload?.size === 1 || payload?.size === 4 ? payload.size : 2;
       const room: Room = {
         code: makeCode(),
+        mode,
         teamSize: size,
         phase: 'lobby',
         hostId: '',
@@ -706,6 +719,119 @@ export function attachMultiplayer(io: Server) {
         hitId: hit && !shielded ? hit.id : null,
         shielded,
         eliminated,
+      });
+
+      if (eliminated && hit) {
+        io.to(myRoom.code).emit('match:elimination', {
+          killerId: me.id,
+          killerName: me.callsign,
+          victimId: hit.id,
+          victimName: hit.callsign,
+          teamScores: myRoom.teamScores,
+        });
+        broadcastState(io, myRoom);
+      }
+      if (myRoom.teamScores[me.team] >= WIN_SCORE) {
+        endMatch(io, myRoom, me.team);
+      }
+    });
+
+
+    // LIVE DUEL WebRTC signaling relay: only between the two players of a
+    // duel room. The server never sees or stores the video itself.
+    socket.on('duel:signal', (payload: { kind?: string; data?: unknown }, ack?: Ack) => {
+      if (!myRoom || !me) { ack?.({ ok: false, error: 'NOT IN A ROOM' }); return; }
+      if (myRoom.mode !== 'duel') { ack?.({ ok: false, error: 'NOT A DUEL ROOM' }); return; }
+      const kind = payload?.kind;
+      if (kind !== 'offer' && kind !== 'answer' && kind !== 'ice' && kind !== 'restart') {
+        ack?.({ ok: false, error: 'BAD SIGNAL' });
+        return;
+      }
+      let size = 0;
+      try { size = JSON.stringify(payload?.data ?? null).length; } catch { size = Infinity; }
+      if (size > 65_536) { ack?.({ ok: false, error: 'SIGNAL TOO LARGE' }); return; }
+      const peer = [...myRoom.players.values()].find((p) => p.id !== me!.id);
+      if (!peer || !peer.socketId) { ack?.({ ok: false, error: 'OPPONENT NOT CONNECTED' }); return; }
+      io.to(peer.socketId).emit('duel:signal', { fromId: me.id, kind, data: payload?.data ?? null });
+      ack?.({ ok: true });
+    });
+
+    // LIVE DUEL shot: the shooter's device ran pose detection on the
+    // opponent's live video and claims a body zone (or null = miss).
+    // The server fixes damage by zone and validates rate/ammo/alive;
+    // hit claims are inherently trust-based (see README) but damage rate
+    // is hard-capped here.
+    socket.on('duel:shoot', (payload: { weapon?: string; zone?: string | null }) => {
+      if (!myRoom || !me || myRoom.mode !== 'duel' || myRoom.phase !== 'playing' || !me.alive) return;
+      const now = Date.now();
+      const weaponId: WeaponId = payload?.weapon === 'rapid' ? 'rapid' : 'pulse';
+      me.weapon = weaponId;
+      const w = WEAPONS[weaponId];
+      if (me.reloadUntil > 0 && now >= me.reloadUntil) {
+        me.ammo[weaponId] = w.mag;
+        me.reloadUntil = 0;
+      }
+      if (now - me.lastShotAt < w.intervalMs * 0.8) return;
+      if (now < me.reloadUntil) return;
+      if (me.ammo[weaponId] <= 0) {
+        me.reloadUntil = now + w.reloadMs;
+        return;
+      }
+      const zone: DuelZone | null =
+        payload?.zone === 'head' || payload?.zone === 'torso' || payload?.zone === 'limb'
+          ? payload.zone
+          : null;
+      const target = [...myRoom.players.values()].find((p) => p.id !== me!.id) ?? null;
+
+      me.lastShotAt = now;
+      me.ammo[weaponId]--;
+      if (me.ammo[weaponId] === 0) me.reloadUntil = now + w.reloadMs;
+
+      let damage = 0;
+      let eliminated = false;
+      let shielded = false;
+      const hit = zone !== null && target !== null && target.alive && target.connected ? target : null;
+      if (hit && zone) {
+        if (now < hit.shieldUntil) {
+          shielded = true;
+        } else {
+          damage = Math.round(w.damage * DUEL_ZONE_MULT[zone]);
+          hit.health -= damage;
+          me.score += 10;
+          myRoom.teamScores[me.team] += 10;
+          if (hit.health <= 0) {
+            eliminated = true;
+            hit.health = 0;
+            hit.alive = false;
+            hit.deaths++;
+            hit.respawnAt = now + RESPAWN_MS;
+            me.eliminations++;
+            me.score += 100;
+            myRoom.teamScores[me.team] += 100;
+          }
+          if (hit.socketId) {
+            io.to(hit.socketId).emit('match:hit', {
+              fromId: me.id,
+              damage,
+              zone,
+              health: Math.max(0, Math.ceil(hit.health)),
+              fromAngle: 0,
+              eliminated,
+            });
+          }
+        }
+      }
+
+      io.to(myRoom.code).emit('duel:shot', {
+        shooterId: me.id,
+        weapon: weaponId,
+        zone,
+        damage,
+        hitId: hit && !shielded ? hit.id : null,
+        shielded,
+        eliminated,
+        targetHealth: target ? Math.max(0, Math.ceil(target.health)) : null,
+        teamScores: myRoom.teamScores,
       });
 
       if (eliminated && hit) {

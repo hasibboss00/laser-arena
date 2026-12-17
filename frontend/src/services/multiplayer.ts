@@ -4,6 +4,9 @@ import type { TeamSize, WeaponId } from '../stores/useGameStore';
 /** Wire types for the LASER ARENA multiplayer protocol (backend/src/server/multiplayer.ts). */
 
 export type Team = 'A' | 'B';
+/** team = avatar team modes; duel = 1v1 live-person video duel. */
+export type RoomMode = 'team' | 'duel';
+export type DuelZone = 'head' | 'torso' | 'limb';
 export type RoomPhase = 'lobby' | 'initializing' | 'playing' | 'ended';
 
 export interface RoomPlayer {
@@ -19,10 +22,13 @@ export interface RoomPlayer {
   score: number;
   eliminations: number;
   deaths: number;
+  health: number;
+  alive: boolean;
 }
 
 export interface RoomState {
   code: string;
+  mode: RoomMode;
   teamSize: TeamSize;
   phase: RoomPhase;
   hostId: string;
@@ -80,6 +86,20 @@ export interface HitEvent {
   health: number;
   fromAngle: number;
   eliminated: boolean;
+  /** LIVE DUEL body zone that was hit. */
+  zone?: DuelZone;
+}
+
+export interface DuelShotEvent {
+  shooterId: string;
+  weapon: WeaponId;
+  zone: DuelZone | null;
+  damage: number;
+  hitId: string | null;
+  shielded: boolean;
+  eliminated: boolean;
+  targetHealth: number | null;
+  teamScores: Record<Team, number>;
 }
 
 export interface EliminationEvent {
@@ -142,6 +162,6 @@ export function clearSession() {
   } catch { /* private mode */ }
 }
 
-export function inviteLink(code: string): string {
-  return `${window.location.origin}${window.location.pathname}?room=${code}`;
+export function inviteLink(code: string, duel = false): string {
+  return `${window.location.origin}${window.location.pathname}?room=${code}${duel ? '&duel=1' : ''}`;
 }

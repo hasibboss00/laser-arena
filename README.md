@@ -55,6 +55,21 @@ capability check and a Normal Mode fallback everywhere else.
   offers PLAY WITHOUT CAMERA — the previous arena view, same room and match.
   Honest camera-based play: no surface tracking or room scanning is claimed
   (devices without ARCore cannot do it).
+- **Phase 4.6 — LIVE DUEL (done, primary multiplayer):** 1v1 against the
+  real person. Each player's FRONT camera streams peer-to-peer (WebRTC,
+  Socket.IO signaling relay, Google STUN, no TURN — same-Wi-Fi fallback copy
+  when ICE fails; audio off) so the opponent's actual body fills your screen.
+  No avatar, no fake walls. On-device pose estimation (MediaPipe Pose
+  Landmarker lite, `@mediapipe/tasks-vision` 1.4.0, WASM+model from public
+  CDN) finds head/torso/limb zones in the opponent's live video; a shot
+  damages only when the crosshair is on a visible body part — occluded
+  landmarks are not hittable, so hiding behind something genuinely protects
+  you. Server fixes damage by zone (head ×2, torso ×1, limbs ×0.6) and
+  validates fire rate/ammo/alive; hit claims originate on the shooter's
+  device (trust-based, rate-capped). Ready handshake waits for both cameras
+  + video connection (20s timeout). Team Arena avatar modes remain as
+  secondary. Verified by backend test (51 checks) and
+  `npx tsx frontend/test-hit-zones.mjs` (26 geometry/mapping checks).
 - **Phase 5 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).

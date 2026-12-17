@@ -81,7 +81,7 @@ function shootAt(socket, fromEye, targetChest) {
 }
 
 const server = spawn('node', [path.join(here, 'dist/server/index.js')], {
-  env: { ...process.env, PORT: String(PORT), MATCH_SECONDS: '30', INIT_MS: '2500', CLIENT_ORIGIN: 'http://localhost:5173' },
+  env: { ...process.env, PORT: String(PORT), MATCH_SECONDS: '30', INIT_MS: '2500', DUEL_INIT_MS: '2500', CLIENT_ORIGIN: 'http://localhost:5173' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
@@ -226,6 +226,116 @@ try {
     waited >= 1800 && waited < 7000, `waited=${waited}ms`);
   const snap2 = await waitEvent(a, 'match:snapshot', 5000, (s) => s.players.length === 2);
   check('timeout-started match is playable (snapshot flowing)', Boolean(snap2));
+
+
+  // --- LIVE DUEL: real-person video duel rooms ---
+  const c = await connectClient('C');
+  const d = await connectClient('D');
+  const e = await connectClient('E');
+  const duelCreated = await emitAck(c, 'room:create', { mode: 'duel', callsign: 'CHARLIE' });
+  check('duel room created with mode=duel, 1v1', duelCreated.ok && duelCreated.room.mode === 'duel' && duelCreated.room.teamSize === 1, JSON.stringify(duelCreated.room));
+  const duelJoined = await emitAck(d, 'room:join', { code: duelCreated.code, callsign: 'DELTA' });
+  check('opponent joins duel, server reports duel mode', duelJoined.ok && duelJoined.room.mode === 'duel' && duelJoined.team === 'B', JSON.stringify(duelJoined));
+
+  const outsider = await emitAck(e, 'duel:signal', { kind: 'offer', data: { type: 'offer', sdp: 'x' } });
+  check('signaling from non-member rejected', outsider.ok === false, JSON.stringify(outsider));
+  const teamSignal = await emitAck(b2, 'duel:signal', { kind: 'offer', data: { type: 'offer', sdp: 'x' } });
+  check('signaling in a team room rejected', teamSignal.ok === false && /DUEL/.test(teamSignal.error), JSON.stringify(teamSignal));
+
+  const offerSeen = waitEvent(d, 'duel:signal', 5000, (m) => m.kind === 'offer');
+  const offerAck = await emitAck(c, 'duel:signal', { kind: 'offer', data: { type: 'offer', sdp: 'fake-sdp-offer' } });
+  const offerMsg = await offerSeen;
+  check('WebRTC offer relayed to opponent only', offerAck.ok && offerMsg.data.sdp === 'fake-sdp-offer' && offerMsg.fromId === duelCreated.playerId, JSON.stringify(offerMsg));
+  const answerSeen = waitEvent(c, 'duel:signal', 5000, (m) => m.kind === 'answer');
+  await emitAck(d, 'duel:signal', { kind: 'answer', data: { type: 'answer', sdp: 'fake-sdp-answer' } });
+  check('WebRTC answer relayed back', (await answerSeen).data.sdp === 'fake-sdp-answer');
+  const iceSeen = waitEvent(d, 'duel:signal', 5000, (m) => m.kind === 'ice');
+  await emitAck(c, 'duel:signal', { kind: 'ice', data: { candidate: 'candidate:1', sdpMid: '0' } });
+  check('ICE candidate relayed', (await iceSeen).data.candidate === 'candidate:1');
+
+  const duelInit = waitEvent(c, 'room:state', 5000, (st) => st.phase === 'initializing');
+  const duelStart = await emitAck(c, 'match:start', {});
+  check('duel host start accepted', duelStart.ok === true, JSON.stringify(duelStart));
+  await duelInit;
+  const duelStarted = waitEvent(c, 'match:started', 8000);
+  c.emit('match:ready', { camera: true });
+  d.emit('match:ready', { camera: true });
+  await duelStarted;
+  check('duel starts when both cameras ready', true);
+  await sleep(2300); // spawn shields expire
+
+  const dDuelHits = [];
+  d.on('match:hit', (h) => dDuelHits.push(h));
+  const headShot = waitEvent(c, 'duel:shot', 5000, (sh) => sh.shooterId === duelCreated.playerId);
+  c.emit('duel:shoot', { weapon: 'pulse', zone: 'head' });
+  const head = await headShot;
+  check('headshot damage = 34 x2 = 68, health 32', head.damage === 68 && head.targetHealth === 32 && head.zone === 'head', JSON.stringify(head));
+
+  // fire-rate validation: immediate second shot must be dropped
+  let extraShots = 0;
+  const countExtra = () => { extraShots++; };
+  c.on('duel:shot', countExtra);
+  c.emit('duel:shoot', { weapon: 'pulse', zone: 'head' });
+  await sleep(120);
+  c.off('duel:shot', countExtra);
+  check('fire-rate validation drops too-fast shot', extraShots === 0, `extra=${extraShots}`);
+
+  await sleep(250);
+  const torsoShot = waitEvent(c, 'duel:shot', 5000, (sh) => sh.zone === 'torso');
+  const duelElim = waitEvent(c, 'match:elimination', 5000);
+  c.emit('duel:shoot', { weapon: 'pulse', zone: 'torso' });
+  const torso = await torsoShot;
+  const dElim = await duelElim;
+  check('torso hit 34 eliminates at 32 health, score 120', torso.damage === 34 && torso.eliminated && dElim.teamScores.A === 120, JSON.stringify({ torso, scores: dElim.teamScores }));
+  check('victim got zone hit events (head 32 -> torso 0)',
+    dDuelHits.length === 2 && dDuelHits[0].zone === 'head' && dDuelHits[0].health === 32 && dDuelHits[1].health === 0,
+    JSON.stringify(dDuelHits));
+
+  const duelRespawn = waitEvent(d, 'match:respawn', 6000, (r) => r.playerId === duelJoined.playerId);
+  await duelRespawn;
+  await sleep(300);
+  const shieldShot = waitEvent(c, 'duel:shot', 5000);
+  c.emit('duel:shoot', { weapon: 'pulse', zone: 'head' });
+  const shielded = await shieldShot;
+  check('respawn shield blocks duel damage', shielded.shielded === true && shielded.damage === 0, JSON.stringify(shielded));
+
+  await sleep(2100); // shield expires
+  const limbShot = waitEvent(c, 'duel:shot', 5000, (sh) => sh.zone === 'limb');
+  c.emit('duel:shoot', { weapon: 'rapid', zone: 'limb' });
+  const limb = await limbShot;
+  check('limb hit damage = round(16 x0.6) = 10', limb.damage === 10 && limb.targetHealth === 90, JSON.stringify(limb));
+
+  await sleep(150);
+  const missShot = waitEvent(c, 'duel:shot', 5000, (sh) => sh.zone === null);
+  c.emit('duel:shoot', { weapon: 'rapid', zone: null });
+  const miss = await missShot;
+  check('miss (hidden/no body part) deals no damage', miss.damage === 0 && miss.hitId === null && miss.targetHealth === 90, JSON.stringify(miss));
+
+  // ammo validation: rapid mag is 24, 2 used. Fire misses until the
+  // magazine is empty (extra attempts are dropped), then confirm a further
+  // shot does not fire during reload, and fires again after it.
+  let rapidShots = 0;
+  const countRapid = (sh) => { if (sh.shooterId === duelCreated.playerId) rapidShots++; };
+  c.on('duel:shot', countRapid);
+  for (let i = 0; i < 26; i++) {
+    c.emit('duel:shoot', { weapon: 'rapid', zone: null });
+    await sleep(120);
+  }
+  await sleep(250);
+  const firedAtEmpty = rapidShots;
+  c.emit('duel:shoot', { weapon: 'rapid', zone: null }); // empty/reloading -> no shot
+  await sleep(300);
+  check('ammo validation: empty magazine does not fire',
+    firedAtEmpty >= 20 && rapidShots === firedAtEmpty, `fired=${rapidShots} atEmpty=${firedAtEmpty}`);
+  await sleep(2000); // auto-reload (1.7s) completes
+  c.emit('duel:shoot', { weapon: 'rapid', zone: null });
+  await sleep(350);
+  c.off('duel:shot', countRapid);
+  check('shot fires again after reload', rapidShots === firedAtEmpty + 1, `fired=${rapidShots}`);
+
+  c.disconnect();
+  d.disconnect();
+  e.disconnect();
 
   // --- host leaves -> promotion ---
   const promoted = waitEvent(b2, 'room:state', 5000, (s) => s.hostId === joined.playerId);

@@ -8,16 +8,18 @@ import { useGameStore } from './stores/useGameStore';
 const ArenaGame = lazy(() => import('./game/ArenaGame'));
 const CameraGame = lazy(() => import('./game/CameraGame'));
 const MultiplayerGame = lazy(() => import('./game/MultiplayerGame'));
+const DuelGame = lazy(() => import('./game/DuelGame'));
 
 export default function App() {
   const page = useGameStore((s) => s.page);
   const setPage = useGameStore((s) => s.setPage);
   // Invite links land straight in multiplayer with the room code prefilled.
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('room')) setPage('multiplayer');
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('room')) setPage(params.get('duel') ? 'duel' : 'multiplayer');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  if (page === 'game' || page === 'camera' || page === 'multiplayer') {
+  if (page === 'game' || page === 'camera' || page === 'multiplayer' || page === 'duel') {
     return (
       <Suspense
         fallback={
@@ -26,7 +28,7 @@ export default function App() {
           </div>
         }
       >
-        {page === 'game' ? <ArenaGame /> : page === 'camera' ? <CameraGame /> : <MultiplayerGame />}
+        {page === 'game' ? <ArenaGame /> : page === 'camera' ? <CameraGame /> : page === 'duel' ? <DuelGame /> : <MultiplayerGame />}
       </Suspense>
     );
   }

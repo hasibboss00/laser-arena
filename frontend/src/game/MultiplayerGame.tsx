@@ -351,6 +351,11 @@ export default function MultiplayerGame() {
     const handleJoinAck = (ack: JoinAck, wasRejoin: boolean) => {
       setBusy(false);
       if (ack.ok && ack.code && ack.token && ack.playerId && ack.team && ack.room) {
+        if (ack.room.mode === 'duel') {
+          saveSession({ code: ack.code, token: ack.token });
+          setPage('duel');
+          return;
+        }
         myIdRef.current = ack.playerId;
         myTeamRef.current = ack.team;
         roomRef.current = ack.room;

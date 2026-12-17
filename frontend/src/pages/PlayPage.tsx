@@ -31,9 +31,9 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
   },
   {
     mode: 'multiplayer',
-    line: 'LIVE CAMERA · ONLINE TEAMS',
+    line: 'LIVE DUEL · REAL PERSON',
     title: 'MULTIPLAYER',
-    detail: 'Create a room, share the code, and fight real players through your own live camera — opponents appear around you in your room, from anywhere. No bots, camera video never leaves your phone. Normal view fallback if no camera.',
+    detail: 'Live Duel 1v1: your opponent is the real person on live video — aim at their actual body, headshots deal double, hide behind something and you cannot be hit. No robots, no fake walls. Team Arena modes also inside.',
     accent: '#f97316',
   },
 ];
@@ -156,24 +156,22 @@ export default function PlayPage() {
       </section>
 
       {mode === 'multiplayer' && (
-        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team size">
-          <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">TEAM SIZE</h2>
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            {([1, 2, 4] as TeamSize[]).map((size) => (
-              <button
-                key={size}
-                type="button"
-                onClick={() => setTeamSize(size)}
-                className={`py-4 text-sm font-black tracking-[0.18em] ${
-                  teamSize === size
-                    ? 'bg-arena-warn text-black'
-                    : 'border border-arena-line text-arena-muted'
-                }`}
-              >
-                {size} VS {size}
-              </button>
-            ))}
-          </div>
+        <>
+        <section className="mt-4 border border-arena-warn bg-arena-panel p-5 sm:p-6" aria-label="Live duel">
+          <p className="text-[10px] font-bold tracking-mega text-arena-warn">PRIMARY MODE · 1 VS 1</p>
+          <h2 className="mt-2 text-2xl font-black tracking-wide">LIVE DUEL</h2>
+          <p className="mt-2 text-sm leading-relaxed text-arena-muted">
+            Real opponent. Real body. No robots. Your front camera streams live to your
+            opponent and theirs to you — aim at their head, torso, arms or legs. Hide
+            behind something and shots cannot touch you.
+          </p>
+          <button
+            type="button"
+            onClick={() => setPage('duel')}
+            className="clip-tag mt-4 w-full bg-arena-warn py-4 text-sm font-black tracking-[0.25em] text-black transition hover:bg-orange-300 sm:w-auto sm:px-12"
+          >
+            ENTER LIVE DUEL
+          </button>
           <p className="mt-3 flex items-center gap-2 text-sm text-arena-muted">
             <span className={`h-2 w-2 rounded-full ${server.state === 'online' ? 'pulse-dot bg-emerald-400' : 'bg-arena-warn'}`} />
             {server.state === 'checking' && 'Checking multiplayer server…'}
@@ -182,6 +180,38 @@ export default function PlayPage() {
             {server.state === 'not-configured' && 'Server not connected in this build'}
           </p>
         </section>
+
+        <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Team arena">
+          <h2 className="text-[11px] font-bold tracking-mega text-arena-muted">TEAM ARENA · AVATAR TEAMS</h2>
+          <p className="mt-2 text-sm text-arena-muted">
+            Virtual team battles in the arena / your camera view. The duel above is the
+            real-person mode.
+          </p>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            {([1, 2, 4] as TeamSize[]).map((size) => (
+              <button
+                key={size}
+                type="button"
+                onClick={() => setTeamSize(size)}
+                className={`py-4 text-sm font-black tracking-[0.18em] ${
+                  teamSize === size
+                    ? 'bg-arena-cyan text-black'
+                    : 'border border-arena-line text-arena-muted'
+                }`}
+              >
+                {size} VS {size}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setPage('multiplayer')}
+            className="mt-4 w-full border border-arena-cyan py-3 text-sm font-black tracking-[0.25em] text-arena-cyan sm:w-auto sm:px-10"
+          >
+            PLAY TEAM {teamSize} VS {teamSize}
+          </button>
+        </section>
+        </>
       )}
 
       <section className="mt-4 border border-arena-line bg-arena-panel p-5 sm:p-6" aria-label="Device check">
@@ -203,15 +233,16 @@ export default function PlayPage() {
         )}
       </section>
 
-      <button
-        type="button"
-        onClick={enter}
-        className="clip-tag mt-6 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black transition hover:bg-cyan-300 sm:w-auto sm:px-12"
-      >
-        {mode === 'single' && 'ENTER SINGLE MODE'}
-        {mode === 'arena' && 'ENTER ARENA PRACTICE'}
-        {mode === 'multiplayer' && `PLAY ${teamSize} VS ${teamSize}`}
-      </button>
+      {mode !== 'multiplayer' && (
+        <button
+          type="button"
+          onClick={enter}
+          className="clip-tag mt-6 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black transition hover:bg-cyan-300 sm:w-auto sm:px-12"
+        >
+          {mode === 'single' && 'ENTER SINGLE MODE'}
+          {mode === 'arena' && 'ENTER ARENA PRACTICE'}
+        </button>
+      )}
     </main>
   );
 }
