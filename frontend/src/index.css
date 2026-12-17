@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@theme {
+  --color-arena-bg: #07090c;
+  --color-arena-panel: #0d1218;
+  --color-arena-panel-2: #111922;
+  --color-arena-line: #1e2a36;
+  --color-arena-cyan: #22d3ee;
+  --color-arena-text: #e6edf3;
+  --color-arena-muted: #8b9bab;
+  --color-arena-warn: #f97316;
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html, body, #root { min-height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-arena-bg);
+  color: var(--color-arena-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: none;
+}
+* { box-sizing: border-box; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--color-arena-cyan); outline-offset: 2px; }
+
+.clip-tag { clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px)); }
+.tracking-mega { letter-spacing: 0.32em; }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+.rise { animation: rise 0.55s ease both; }
+@keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.pulse-dot { animation: pulse-dot 1.8s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .rise, .pulse-dot { animation: none; }
+}
