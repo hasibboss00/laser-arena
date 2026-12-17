@@ -35,6 +35,9 @@ const WIN_SCORE = 1000;
 const RESPAWN_MS = 2000;
 const SHIELD_MS = 2000;
 const RECONNECT_GRACE_MS = 30_000;
+// Camera-session setup window after host start: match begins when every
+// connected player reports ready, or when this deadline passes.
+const INIT_MS = Number(process.env.INIT_MS ?? 15_000);
 const SNAPSHOT_MS = 66; // ~15 Hz
 const MAX_SPEED = 9; // sprint is 7.2 m/s client-side; loose cap, no rubber-banding
 const PLAYER_RADIUS = 0.45;
@@ -48,7 +51,7 @@ const WEAPONS = {
 type WeaponId = keyof typeof WEAPONS;
 
 type Team = 'A' | 'B';
-type Phase = 'lobby' | 'playing' | 'ended';
+type Phase = 'lobby' | 'initializing' | 'playing' | 'ended';
 
 interface Player {
   id: string;
@@ -74,6 +77,10 @@ interface Player {
   score: number;
   eliminations: number;
   deaths: number;
+  /** Camera session ready for the pending match (initializing handshake). */
+  ready: boolean;
+  /** Client-reported view: true = live camera, false = normal view, null = unknown. */
+  camera: boolean | null;
 }
 
 interface Room {
@@ -84,6 +91,7 @@ interface Room {
   players: Map<string, Player>;
   teamScores: Record<Team, number>;
   endsAt: number;
+  initEndsAt: number;
   winner: Team | 'draw' | null;
   createdAt: number;
 }
@@ -130,6 +138,8 @@ function publicPlayer(p: Player, room: Room) {
     team: p.team,
     host: p.id === room.hostId,
     connected: p.connected,
+    ready: p.ready,
+    camera: p.camera,
     score: p.score,
     eliminations: p.eliminations,
     deaths: p.deaths,
@@ -145,6 +155,7 @@ function roomState(room: Room) {
     players: [...room.players.values()].map((p) => publicPlayer(p, room)),
     teamScores: room.teamScores,
     endsAt: room.phase === 'playing' ? room.endsAt : null,
+    initEndsAt: room.phase === 'initializing' ? room.initEndsAt : null,
     winner: room.winner,
   };
 }
@@ -193,17 +204,53 @@ function resetCombatant(room: Room, p: Player, now: number) {
   p.lastShotAt = 0;
 }
 
-function startMatch(io: Server, room: Room) {
+/**
+ * Host pressed START: enter the camera-session setup window. Combat state is
+ * reset and spawns assigned so clients can render opponents around them while
+ * cameras start, but the timer and shooting only begin in beginMatch().
+ */
+function startInitializing(io: Server, room: Room) {
   const now = Date.now();
-  room.phase = 'playing';
+  room.phase = 'initializing';
   room.winner = null;
   room.teamScores = { A: 0, B: 0 };
-  room.endsAt = now + MATCH_SECONDS * 1000;
+  room.initEndsAt = now + INIT_MS;
   for (const p of room.players.values()) {
     p.score = 0;
     p.eliminations = 0;
     p.deaths = 0;
+    p.ready = false;
     resetCombatant(room, p, now);
+    if (p.socketId) {
+      io.to(p.socketId).emit('match:you', { x: p.x, z: p.z, yaw: p.yaw, health: 100 });
+    }
+  }
+  io.to(room.code).emit('match:initializing', { initEndsAt: room.initEndsAt });
+  broadcastState(io, room);
+  io.to(room.code).emit('match:snapshot', snapshot(room));
+}
+
+function allConnectedReady(room: Room): boolean {
+  const connected = [...room.players.values()].filter((p) => p.connected);
+  return connected.length > 0 && connected.every((p) => p.ready);
+}
+
+function beginMatch(io: Server, room: Room) {
+  if (room.phase !== 'initializing') return;
+  const hasA = [...room.players.values()].some((p) => p.team === 'A');
+  const hasB = [...room.players.values()].some((p) => p.team === 'B');
+  if (!hasA || !hasB) {
+    // A whole team left during setup — back to lobby instead of a solo match.
+    room.phase = 'lobby';
+    io.to(room.code).emit('match:cancelled', { reason: 'A TEAM LEFT DURING SETUP' });
+    broadcastState(io, room);
+    return;
+  }
+  const now = Date.now();
+  room.phase = 'playing';
+  room.endsAt = now + MATCH_SECONDS * 1000;
+  for (const p of room.players.values()) {
+    resetCombatant(room, p, now); // fresh shield/ammo at the real start
     if (p.socketId) {
       io.to(p.socketId).emit('match:you', { x: p.x, z: p.z, yaw: p.yaw, health: 100 });
     }
@@ -299,6 +346,7 @@ type Ack = (response: Record<string, unknown>) => void;
 export function attachMultiplayer(io: Server) {
   // Global tick: snapshots, respawns, match timer, reconnect-grace cleanup.
   let lastSnapshot = 0;
+  let lastInitSnapshot = 0;
   setInterval(() => {
     const now = Date.now();
     const doSnapshot = now - lastSnapshot >= SNAPSHOT_MS;
@@ -311,6 +359,15 @@ export function attachMultiplayer(io: Server) {
         }
       }
       if (!rooms.has(room.code)) continue;
+      if (room.phase === 'initializing') {
+        if (allConnectedReady(room) || now >= room.initEndsAt) {
+          beginMatch(io, room);
+        } else if (doSnapshot && now - lastInitSnapshot >= 500) {
+          lastInitSnapshot = now;
+          io.to(room.code).emit('match:snapshot', snapshot(room));
+        }
+        continue;
+      }
       if (room.phase !== 'playing') continue;
       for (const p of room.players.values()) {
         if (!p.alive && p.respawnAt > 0 && now >= p.respawnAt) {
@@ -375,6 +432,8 @@ export function attachMultiplayer(io: Server) {
         score: 0,
         eliminations: 0,
         deaths: 0,
+        ready: false,
+        camera: null,
       };
       room.players.set(player.id, player);
       const spawn = spawnFor(room, player);
@@ -398,6 +457,7 @@ export function attachMultiplayer(io: Server) {
         players: new Map(),
         teamScores: { A: 0, B: 0 },
         endsAt: 0,
+        initEndsAt: 0,
         winner: null,
         createdAt: Date.now(),
       };
@@ -424,7 +484,7 @@ export function attachMultiplayer(io: Server) {
       attach(room, player);
       ack?.(joinAck(room, player));
       broadcastState(io, room);
-      if (room.phase === 'playing') {
+      if (room.phase === 'playing' || room.phase === 'initializing') {
         socket.emit('match:snapshot', snapshot(room));
       }
     });
@@ -443,7 +503,7 @@ export function attachMultiplayer(io: Server) {
       player.lastMoveAt = Date.now();
       ack?.(joinAck(room, player));
       broadcastState(io, room);
-      if (room.phase === 'playing') socket.emit('match:snapshot', snapshot(room));
+      if (room.phase === 'playing' || room.phase === 'initializing') socket.emit('match:snapshot', snapshot(room));
     });
 
     socket.on('room:leave', () => {
@@ -458,7 +518,7 @@ export function attachMultiplayer(io: Server) {
     socket.on('match:start', (_payload: unknown, ack?: Ack) => {
       if (!myRoom || !me) { ack?.({ ok: false, error: 'NOT IN A ROOM' }); return; }
       if (myRoom.hostId !== me.id) { ack?.({ ok: false, error: 'ONLY THE HOST CAN START' }); return; }
-      if (myRoom.phase === 'playing') { ack?.({ ok: false, error: 'MATCH ALREADY RUNNING' }); return; }
+      if (myRoom.phase === 'playing' || myRoom.phase === 'initializing') { ack?.({ ok: false, error: 'MATCH ALREADY RUNNING' }); return; }
       const hasA = [...myRoom.players.values()].some((p) => p.team === 'A' && p.connected);
       const hasB = [...myRoom.players.values()].some((p) => p.team === 'B' && p.connected);
       if (!hasA || !hasB) {
@@ -466,7 +526,23 @@ export function attachMultiplayer(io: Server) {
         return;
       }
       ack?.({ ok: true });
-      startMatch(io, myRoom);
+      startInitializing(io, myRoom);
+    });
+
+    socket.on('match:ready', (payload: { camera?: boolean }) => {
+      if (!myRoom || !me) return;
+      me.camera = payload?.camera === true;
+      if (myRoom.phase !== 'initializing') return;
+      me.ready = true;
+      broadcastState(io, myRoom);
+      if (allConnectedReady(myRoom)) beginMatch(io, myRoom);
+    });
+
+    // Lobby camera pre-check status (also used for the ready handshake).
+    socket.on('player:camera', (payload: { camera?: boolean }) => {
+      if (!myRoom || !me) return;
+      me.camera = payload?.camera === true;
+      broadcastState(io, myRoom);
     });
 
     socket.on('room:again', (_payload: unknown, ack?: Ack) => {
@@ -482,6 +558,7 @@ export function attachMultiplayer(io: Server) {
         p.deaths = 0;
         p.health = 100;
         p.alive = true;
+        p.ready = false;
       }
       ack?.({ ok: true });
       broadcastState(io, myRoom);
@@ -652,6 +729,9 @@ export function attachMultiplayer(io: Server) {
         me.socketId = null;
         me.disconnectedAt = Date.now();
         broadcastState(io, myRoom);
+        if (myRoom.phase === 'initializing' && allConnectedReady(myRoom)) {
+          beginMatch(io, myRoom);
+        }
       }
     });
   });

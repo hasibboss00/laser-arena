@@ -4,7 +4,7 @@ import type { TeamSize, WeaponId } from '../stores/useGameStore';
 /** Wire types for the LASER ARENA multiplayer protocol (backend/src/server/multiplayer.ts). */
 
 export type Team = 'A' | 'B';
-export type RoomPhase = 'lobby' | 'playing' | 'ended';
+export type RoomPhase = 'lobby' | 'initializing' | 'playing' | 'ended';
 
 export interface RoomPlayer {
   id: string;
@@ -12,6 +12,10 @@ export interface RoomPlayer {
   team: Team;
   host: boolean;
   connected: boolean;
+  /** Camera-session ready during the initializing handshake. */
+  ready: boolean;
+  /** true = live camera view, false = normal view, null = not reported yet. */
+  camera: boolean | null;
   score: number;
   eliminations: number;
   deaths: number;
@@ -25,6 +29,7 @@ export interface RoomState {
   players: RoomPlayer[];
   teamScores: Record<Team, number>;
   endsAt: number | null;
+  initEndsAt: number | null;
   winner: Team | 'draw' | null;
 }
 

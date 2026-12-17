@@ -1,8 +1,10 @@
 /**
  * Real two-client multiplayer test: boots the built backend, connects two
  * socket.io clients, and plays a scripted 1v1 — wrong-code rejection,
- * host-only start, cover blocking shots, elimination + scoring, respawn,
- * disconnect/reconnect with token, timer end, play-again, host promotion.
+ * host-only start, camera-session initializing/ready handshake (ready path
+ * and auto-start timeout path), cover blocking shots, elimination + scoring,
+ * respawn, disconnect/reconnect with token, timer end, play-again,
+ * host promotion.
  *
  * Run: npm run build (root) && npm run test:multiplayer -w backend
  */
@@ -79,7 +81,7 @@ function shootAt(socket, fromEye, targetChest) {
 }
 
 const server = spawn('node', [path.join(here, 'dist/server/index.js')], {
-  env: { ...process.env, PORT: String(PORT), MATCH_SECONDS: '30', CLIENT_ORIGIN: 'http://localhost:5173' },
+  env: { ...process.env, PORT: String(PORT), MATCH_SECONDS: '30', INIT_MS: '2500', CLIENT_ORIGIN: 'http://localhost:5173' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
@@ -115,10 +117,30 @@ try {
   const bStart = await emitAck(b, 'match:start', {});
   check('non-host cannot start', bStart.ok === false && /HOST/.test(bStart.error), JSON.stringify(bStart));
 
-  const startedA = waitEvent(a, 'match:started');
+  // --- camera-session handshake: start -> initializing, ready -> playing ---
+  let startedEarly = false;
+  a.once('match:started', () => { startedEarly = true; });
+  const initState = waitEvent(a, 'room:state', 5000, (s) => s.phase === 'initializing');
   const aStart = await emitAck(a, 'match:start', {});
-  check('host starts match', aStart.ok === true, JSON.stringify(aStart));
-  await startedA;
+  check('host start accepted', aStart.ok === true, JSON.stringify(aStart));
+  const initializing = await initState;
+  check('room enters initializing with a deadline, nobody ready yet',
+    initializing.initEndsAt > Date.now()
+      && initializing.players.every((p) => p.ready === false),
+    JSON.stringify(initializing));
+  a.emit('match:ready', { camera: true });
+  const aReadyState = await waitEvent(b, 'room:state', 5000,
+    (s) => s.players.find((p) => p.id === created.playerId)?.ready === true);
+  check('A ready flag + camera view broadcast',
+    aReadyState.players.find((p) => p.id === created.playerId).camera === true,
+    JSON.stringify(aReadyState.players));
+  await sleep(600);
+  check('match does not start until everyone is ready', startedEarly === false);
+  const startedA = waitEvent(a, 'match:started');
+  const startedB = waitEvent(b, 'match:started');
+  b.emit('match:ready', { camera: false }); // normal-view fallback player
+  await Promise.all([startedA, startedB]);
+  check('both ready (camera + normal view) -> match starts', true);
 
   const snap1 = await waitEvent(a, 'match:snapshot', 5000, (s) => s.players.length === 2);
   const pa = snap1.players.find((p) => p.id === created.playerId);
@@ -190,6 +212,20 @@ try {
   check('host PLAY AGAIN accepted', again.ok === true, JSON.stringify(again));
   const lobby = await againState;
   check('room back in lobby, scores reset', lobby.teamScores.A === 0 && lobby.teamScores.B === 0);
+
+  // --- timeout path: B never readies, match auto-starts at the deadline ---
+  const init2 = waitEvent(a, 'room:state', 5000, (s) => s.phase === 'initializing');
+  const aStart2 = await emitAck(a, 'match:start', {});
+  check('host starts second match', aStart2.ok === true, JSON.stringify(aStart2));
+  await init2;
+  a.emit('match:ready', { camera: true });
+  const t0 = Date.now();
+  await waitEvent(a, 'match:started', 8000);
+  const waited = Date.now() - t0;
+  check('auto-start after init timeout when a player never readies',
+    waited >= 1800 && waited < 7000, `waited=${waited}ms`);
+  const snap2 = await waitEvent(a, 'match:snapshot', 5000, (s) => s.players.length === 2);
+  check('timeout-started match is playable (snapshot flowing)', Boolean(snap2));
 
   // --- host leaves -> promotion ---
   const promoted = waitEvent(b2, 'room:state', 5000, (s) => s.hostId === joined.playerId);

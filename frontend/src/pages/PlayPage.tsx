@@ -31,9 +31,9 @@ const MODES: { mode: GameMode; line: string; title: string; detail: string; acce
   },
   {
     mode: 'multiplayer',
-    line: 'ONLINE TEAMS',
+    line: 'LIVE CAMERA · ONLINE TEAMS',
     title: 'MULTIPLAYER',
-    detail: 'Real online rooms with real players — create a room, share the code, and fight team vs team in the arena. No bots.',
+    detail: 'Create a room, share the code, and fight real players through your own live camera — opponents appear around you in your room, from anywhere. No bots, camera video never leaves your phone. Normal view fallback if no camera.',
     accent: '#f97316',
   },
 ];

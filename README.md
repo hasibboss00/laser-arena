@@ -40,6 +40,21 @@ capability check and a Normal Mode fallback everywhere else.
   promotion. No bots or fake players. Verified by
   `npm run test:multiplayer -w backend` (two real socket clients play a
   scripted 1v1 against the built server).
+- **Phase 4.5 — Live-camera multiplayer (done):** multiplayer no longer puts
+  everyone in a shared virtual room. Each player fights through their own
+  live rear camera — opponents/teammates appear as synchronized avatars around
+  them in their own room, from any location; camera video is never sent to
+  other players. A shared logical combat space (same 28×28 m coordinates,
+  cover layout and server raycast) keeps positions/directions/distances fair
+  without pretending physical rooms overlap; logical cover renders as visible
+  translucent holograms so shot-blocking cover is never invisible. Aim by
+  turning the phone (gyro, calibrated at spawn) + drag, move with the
+  joystick/WASD. Host start enters an INITIALIZING CAMERA handshake: the match
+  begins when every connected player reports camera-ready (or normal-view
+  fallback) or after a 15s auto-start timeout. Camera denied/unavailable
+  offers PLAY WITHOUT CAMERA — the previous arena view, same room and match.
+  Honest camera-based play: no surface tracking or room scanning is claimed
+  (devices without ARCore cannot do it).
 - **Phase 5 — AR:** WebXR placement on supported Android; camera-based
   fallback where tracked AR is unavailable (iOS Safari has no WebXR
   immersive-ar, so full plane tracking is never claimed there).

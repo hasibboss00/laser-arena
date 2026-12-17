@@ -5,7 +5,7 @@ import { useGameStore, type TeamSize, type WeaponId } from '../stores/useGameSto
 import { GameAudio } from './audio';
 import { WEAPONS, angleDiff, panFor } from './tactical';
 import {
-  EYE, PLAYER_RADIUS,
+  ARENA_HALF, COVERS, EYE, PLAYER_RADIUS,
   buildArena, buildEnemy, buildViewmodel, collidersFromCovers, pushOut,
   type Enemy,
 } from './ArenaGame';
@@ -85,6 +85,73 @@ function drawNameplate(av: Avatar, health: number, friendly: boolean) {
   av.nameTexture.needsUpdate = true;
 }
 
+/**
+ * Camera-mode cover: the shared logical cover blocks rendered as translucent
+ * tactical holograms over the player's real room. Cover that blocks shots on
+ * the server is always visible — never an invisible blocker. No virtual
+ * floor/walls: only a faint ground grid, boundary fence and the holograms.
+ */
+function buildHologramCovers(scene: THREE.Scene): THREE.Mesh[] {
+  const blockers: THREE.Mesh[] = [];
+  const fillMat = new THREE.MeshStandardMaterial({
+    color: 0x0b2536, metalness: 0.15, roughness: 0.4,
+    transparent: true, opacity: 0.38, emissive: 0x083344, emissiveIntensity: 0.7,
+  });
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.95 });
+  const topMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.85 });
+  for (const c of COVERS) {
+    const geo = new THREE.BoxGeometry(c.w, c.h, c.d);
+    const mesh = new THREE.Mesh(geo, fillMat);
+    mesh.position.set(c.x, c.h / 2, c.z);
+    scene.add(mesh);
+    blockers.push(mesh);
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat);
+    edges.position.copy(mesh.position);
+    scene.add(edges);
+    const top = new THREE.Mesh(new THREE.BoxGeometry(c.w + 0.04, 0.045, c.d + 0.04), topMat);
+    top.position.set(c.x, c.h + 0.02, c.z);
+    scene.add(top);
+  }
+  // faint boundary fence so the logical arena edge is visible and fair
+  const fenceMat = new THREE.MeshBasicMaterial({
+    color: 0x22d3ee, transparent: true, opacity: 0.06,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  const fenceGeo = new THREE.PlaneGeometry(ARENA_HALF * 2, 2.4);
+  const fences: [number, number, number][] = [
+    [0, -ARENA_HALF, 0], [0, ARENA_HALF, Math.PI],
+    [-ARENA_HALF, 0, Math.PI / 2], [ARENA_HALF, 0, -Math.PI / 2],
+  ];
+  for (const [x, z, ry] of fences) {
+    const fence = new THREE.Mesh(fenceGeo, fenceMat);
+    fence.position.set(x, 1.2, z);
+    fence.rotation.y = ry;
+    scene.add(fence);
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(ARENA_HALF * 2, 0.05, 0.05), topMat);
+    rail.position.set(x, 2.42, z);
+    rail.rotation.y = ry;
+    scene.add(rail);
+  }
+  const grid = new THREE.GridHelper(ARENA_HALF * 2, 28, 0x22d3ee, 0x155e75);
+  const gridMat = grid.material as THREE.Material;
+  gridMat.transparent = true;
+  gridMat.opacity = 0.16;
+  grid.position.y = 0.02;
+  scene.add(grid);
+  return blockers;
+}
+
+type ViewMode = 'camera' | 'arena';
+type CamState = 'idle' | 'requesting' | 'live' | 'denied';
+
+/** Local match state carried across an engine rebuild (camera <-> normal view). */
+interface PersistedMatch {
+  x: number; z: number; yaw: number; pitch: number;
+  health: number; dead: boolean; shield: boolean;
+  weaponId: WeaponId; ammo: Record<WeaponId, number>;
+  shots: number; hits: number; scoreA: number; scoreB: number; timeLeft: number;
+}
+
 export default function MultiplayerGame() {
   const setPage = useGameStore((s) => s.setPage);
   const recordMatch = useGameStore((s) => s.recordMatch);
@@ -119,6 +186,13 @@ export default function MultiplayerGame() {
   const [portrait, setPortrait] = useState(() => window.innerHeight > window.innerWidth);
   const [joyKnob, setJoyKnob] = useState({ x: 0, y: 0 });
   const [sprintOn, setSprintOn] = useState(false);
+  // Live-camera multiplayer is the default view; the virtual arena is the
+  // honest fallback when a camera is denied/unavailable (same match either way).
+  const [viewMode, setViewMode] = useState<ViewMode>('camera');
+  const [camState, setCamState] = useState<CamState>('idle');
+  const [camError, setCamError] = useState('');
+  const [initSecs, setInitSecs] = useState(0);
+  const [gyroOn, setGyroOn] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
   const engineRef = useRef<EngineApi | null>(null);
@@ -128,12 +202,19 @@ export default function MultiplayerGame() {
   const roomRef = useRef<RoomState | null>(null);
   const spawnRef = useRef<{ x: number; z: number; yaw: number } | null>(null);
   const recordedRef = useRef(false);
+  const viewModeRef = useRef<ViewMode>('camera');
+  const streamRef = useRef<MediaStream | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const readySentRef = useRef<number | null>(null);
+  const persistRef = useRef<PersistedMatch | null>(null);
   const leavingRef = useRef(false);
   const feedTimer = useRef(0);
   const [myId, setMyId] = useState<string | null>(null);
   const [myTeam, setMyTeam] = useState<Team | null>(null);
 
-  const inMatch = room?.phase === 'playing' || room?.phase === 'ended';
+  const inMatch = room?.phase === 'initializing' || room?.phase === 'playing' || room?.phase === 'ended';
+  const connectedCount = room?.players.filter((p) => p.connected).length ?? 0;
+  const readyCount = room?.players.filter((p) => p.connected && p.ready).length ?? 0;
   const isHost = Boolean(room && myId && room.hostId === myId);
 
   const showFeed = useCallback((text: string) => {
@@ -141,6 +222,105 @@ export default function MultiplayerGame() {
     window.clearTimeout(feedTimer.current);
     feedTimer.current = window.setTimeout(() => setFeed(''), 1800);
   }, []);
+
+  const chooseView = useCallback((v: ViewMode) => {
+    viewModeRef.current = v;
+    setViewMode(v);
+  }, []);
+
+  const attachVideo = useCallback((el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    if (el && streamRef.current && el.srcObject !== streamRef.current) {
+      el.srcObject = streamRef.current;
+      void el.play().catch(() => undefined);
+    }
+  }, []);
+
+  const startCamera = useCallback(async (): Promise<boolean> => {
+    if (streamRef.current) {
+      setCamState('live');
+      return true;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCamState('denied');
+      setCamError('This browser does not expose a camera here.');
+      socketRef.current?.emit('player:camera', { camera: false });
+      return false;
+    }
+    setCamState('requesting');
+    setCamError('');
+    try {
+      // iOS gyro permission needs a user gesture; piggyback on this call.
+      const doe = DeviceOrientationEvent as unknown as {
+        requestPermission?: () => Promise<string>;
+      };
+      if (typeof doe.requestPermission === 'function') {
+        try { await doe.requestPermission(); } catch { /* drag aim still works */ }
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => undefined);
+      }
+      setCamState('live');
+      socketRef.current?.emit('player:camera', { camera: true });
+      return true;
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : '';
+      setCamState('denied');
+      setCamError(
+        name === 'NotAllowedError'
+          ? 'Camera permission was denied.'
+          : 'No camera could be started on this device.',
+      );
+      socketRef.current?.emit('player:camera', { camera: false });
+      return false;
+    }
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCamState('idle');
+    socketRef.current?.emit('player:camera', { camera: false });
+  }, []);
+
+  // Auto-start the camera when a match initializes (or on late join into play).
+  // If the browser blocks it without a tap, the overlay offers ENABLE CAMERA.
+  useEffect(() => {
+    if (
+      (room?.phase === 'initializing' || room?.phase === 'playing')
+      && viewMode === 'camera' && camState === 'idle'
+    ) {
+      void startCamera();
+    }
+  }, [room?.phase, viewMode, camState, startCamera]);
+
+  // Ready handshake: camera live (or normal-view fallback chosen) -> ready.
+  useEffect(() => {
+    if (room?.phase !== 'initializing' || !room.initEndsAt) return;
+    if (readySentRef.current === room.initEndsAt) return;
+    const cameraReady = viewMode === 'camera' && camState === 'live';
+    if (cameraReady || viewMode === 'arena') {
+      readySentRef.current = room.initEndsAt;
+      socketRef.current?.emit('match:ready', { camera: cameraReady });
+    }
+  }, [room?.phase, room?.initEndsAt, camState, viewMode]);
+
+  // Initializing auto-start countdown.
+  useEffect(() => {
+    if (room?.phase !== 'initializing' || !room.initEndsAt) return;
+    const deadline = room.initEndsAt;
+    const tick = () => setInitSecs(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    tick();
+    const t = window.setInterval(tick, 250);
+    return () => window.clearInterval(t);
+  }, [room?.phase, room?.initEndsAt]);
 
   // connecting elapsed timer (honest cold-start feedback)
   useEffect(() => {
@@ -237,12 +417,27 @@ export default function MultiplayerGame() {
     socket.on('room:state', (state: RoomState) => {
       roomRef.current = state;
       setRoom(state);
-      if (state.phase === 'lobby') setResults(null);
+      if (state.phase === 'lobby') {
+        setResults(null);
+        persistRef.current = null;
+      }
     });
-    socket.on('match:started', () => {
+    socket.on('match:initializing', () => {
       recordedRef.current = false;
+      readySentRef.current = null;
+      persistRef.current = null;
       setResults(null);
       setKillFeed([]);
+      setPaused(false);
+      setError('');
+    });
+    socket.on('match:started', () => {
+      setResults(null);
+      setPaused(false);
+      showFeed('READY FOR COMBAT');
+    });
+    socket.on('match:cancelled', (c: { reason?: string }) => {
+      setError(c.reason ?? 'MATCH CANCELLED');
       setPaused(false);
     });
     socket.on('match:you', (you: { x: number; z: number; yaw: number }) => {
@@ -287,6 +482,8 @@ export default function MultiplayerGame() {
 
     return () => {
       leavingRef.current = true;
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
       socket.removeAllListeners();
       socket.disconnect();
       socketRef.current = null;
@@ -341,6 +538,7 @@ export default function MultiplayerGame() {
 
   function leaveRoom(toPage: 'play' | 'home' = 'play') {
     leavingRef.current = true;
+    stopCamera();
     socketRef.current?.emit('room:leave');
     clearSession();
     if (document.pointerLockElement) document.exitPointerLock();
@@ -404,12 +602,18 @@ export default function MultiplayerGame() {
     const socket: Socket = socketOrNull;
     const store = useGameStore.getState();
     const quality = store.quality;
-    const shadows = quality !== 'low';
+    const cameraMode = viewModeRef.current === 'camera';
+    const shadows = quality !== 'low' && !cameraMode;
     const audio = new GameAudio();
     audio.init();
     const colliders = collidersFromCovers();
 
-    const renderer = new THREE.WebGLRenderer({ antialias: quality !== 'low', powerPreference: 'high-performance' });
+    const renderer = new THREE.WebGLRenderer({
+      antialias: quality !== 'low',
+      alpha: cameraMode,
+      powerPreference: 'high-performance',
+    });
+    if (cameraMode) renderer.setClearColor(0x000000, 0);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality === 'low' ? 1.25 : quality === 'high' ? 2 : 1.6));
     renderer.shadowMap.enabled = shadows;
     renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -417,13 +621,17 @@ export default function MultiplayerGame() {
     renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;';
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x07090c);
-    scene.fog = new THREE.Fog(0x07090c, 16, 38);
-    const camera = new THREE.PerspectiveCamera(75, 1, 0.05, 80);
+    if (!cameraMode) {
+      scene.background = new THREE.Color(0x07090c);
+      scene.fog = new THREE.Fog(0x07090c, 16, 38);
+    }
+    // Camera mode: world = shared logical space, scene camera sits at the
+    // local player's logical position; the background is their real room.
+    const camera = new THREE.PerspectiveCamera(cameraMode ? 72 : 75, 1, 0.05, 80);
     camera.rotation.order = 'YXZ';
     scene.add(camera);
-    scene.add(new THREE.AmbientLight(0x8fb8cc, 0.55));
-    const sun = new THREE.DirectionalLight(0xdbeafe, 1.5);
+    scene.add(new THREE.AmbientLight(cameraMode ? 0xbfd9e8 : 0x8fb8cc, cameraMode ? 0.95 : 0.55));
+    const sun = new THREE.DirectionalLight(cameraMode ? 0xffffff : 0xdbeafe, cameraMode ? 1.6 : 1.5);
     sun.position.set(8, 14, 6);
     if (shadows) {
       sun.castShadow = true;
@@ -436,7 +644,7 @@ export default function MultiplayerGame() {
     const cyanLight = new THREE.PointLight(0x0891b2, 60, 30);
     cyanLight.position.set(0, 5, 0);
     scene.add(cyanLight);
-    const blockers = buildArena(scene, shadows);
+    const blockers = cameraMode ? buildHologramCovers(scene) : buildArena(scene, shadows);
     const view = buildViewmodel();
     camera.add(view.group);
     const muzzleLight = new THREE.PointLight(0x22d3ee, 0, 6);
@@ -498,14 +706,24 @@ export default function MultiplayerGame() {
 
     // ---- local player state ----
     const spawn = spawnRef.current ?? { x: 0, z: myTeamRef.current === 'B' ? -11.5 : 11.5, yaw: myTeamRef.current === 'B' ? Math.PI : 0 };
-    const playerPos = new THREE.Vector3(spawn.x, 0, spawn.z);
-    let yaw = spawn.yaw;
-    let pitch = 0;
-    let health = 100;
-    let dead = false;
-    let shield = true;
-    let weaponId: WeaponId = store.weapon;
-    const ammoByWeapon: Record<WeaponId, number> = { pulse: WEAPONS.pulse.mag, rapid: WEAPONS.rapid.mag };
+    const persist = persistRef.current;
+    const playerPos = new THREE.Vector3(persist?.x ?? spawn.x, 0, persist?.z ?? spawn.z);
+    let yaw = persist?.yaw ?? spawn.yaw;
+    let pitch = persist?.pitch ?? 0;
+    // Camera-mode aim: yaw = baseYaw (spawn facing) + gyro + drag offset.
+    let baseYaw = yaw;
+    let dragYaw = 0;
+    let dragPitch = 0;
+    let gyroYaw = 0;
+    let gyroPitch = 0;
+    let gyroAlpha0: number | null = null;
+    let health = persist?.health ?? 100;
+    let dead = persist?.dead ?? false;
+    let shield = persist?.shield ?? true;
+    let weaponId: WeaponId = persist?.weaponId ?? store.weapon;
+    const ammoByWeapon: Record<WeaponId, number> = persist
+      ? { ...persist.ammo }
+      : { pulse: WEAPONS.pulse.mag, rapid: WEAPONS.rapid.mag };
     const weapon = () => WEAPONS[weaponId];
     const ammo = () => ammoByWeapon[weaponId];
     let reloadingUntil = 0;
@@ -515,11 +733,11 @@ export default function MultiplayerGame() {
     let sprintHeld = false;
     let recoil = 0;
     let bobPhase = 0;
-    let shots = 0;
-    let hits = 0;
-    let scoreA = roomRef.current?.teamScores.A ?? 0;
-    let scoreB = roomRef.current?.teamScores.B ?? 0;
-    let timeLeft = 180;
+    let shots = persist?.shots ?? 0;
+    let hits = persist?.hits ?? 0;
+    let scoreA = persist?.scoreA ?? roomRef.current?.teamScores.A ?? 0;
+    let scoreB = persist?.scoreB ?? roomRef.current?.teamScores.B ?? 0;
+    let timeLeft = persist?.timeLeft ?? 180;
     const keys = new Set<string>();
     const joy = { x: 0, y: 0 };
     const clock = new THREE.Clock();
@@ -540,10 +758,20 @@ export default function MultiplayerGame() {
     interface SnapBuf { at: number; players: Map<string, Snapshot['players'][number]> }
     const snapBuf: SnapBuf[] = [];
 
+    const blobGeo = new THREE.CircleGeometry(0.55, 20);
+    const blobMat = new THREE.MeshBasicMaterial({
+      color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false,
+    });
     function ensureAvatar(id: string, team: Team): Avatar {
       let av = avatars.get(id);
       if (av) return av;
       const enemy = buildEnemy(avatars.size + 1, shadows);
+      if (cameraMode) {
+        const blob = new THREE.Mesh(blobGeo, blobMat);
+        blob.rotation.x = -Math.PI / 2;
+        blob.position.y = 0.02;
+        enemy.group.add(blob);
+      }
       const friendly = team === myTeamRef.current;
       const color = friendly ? 0x22d3ee : 0xff5a1f;
       enemy.coreMat.color.setHex(color);
@@ -678,19 +906,46 @@ export default function MultiplayerGame() {
       keys.delete(ev.code);
       if (ev.code === 'Space') firing = false;
     }
+    let mouseAim: { x: number; y: number } | null = null;
     function onMouseMove(ev: MouseEvent) {
-      if (document.pointerLockElement !== renderer.domElement || pausedLocal) return;
+      if (pausedLocal) return;
+      if (cameraMode) {
+        // Desktop camera mode: drag to aim (FIRE button / Space to shoot).
+        if (!mouseAim) return;
+        engineRef.current?.aim(ev.clientX - mouseAim.x, ev.clientY - mouseAim.y);
+        mouseAim = { x: ev.clientX, y: ev.clientY };
+        return;
+      }
+      if (document.pointerLockElement !== renderer.domElement) return;
       yaw -= ev.movementX * 0.0021 * sensitivityScale();
       pitch -= ev.movementY * 0.0021 * sensitivityScale();
       pitch = Math.max(-1.35, Math.min(1.35, pitch));
     }
     function onMouseDown(ev: MouseEvent) {
       if (ev.button !== 0) return;
+      if (cameraMode) {
+        if ((ev.target as HTMLElement).closest('button')) return;
+        mouseAim = { x: ev.clientX, y: ev.clientY };
+        return;
+      }
       if (document.pointerLockElement === renderer.domElement) firing = true;
       else if (!isTouch && !pausedLocal && roomRef.current?.phase === 'playing') lockPointer();
     }
     function onMouseUp(ev: MouseEvent) {
-      if (ev.button === 0) firing = false;
+      if (ev.button === 0) {
+        firing = false;
+        mouseAim = null;
+      }
+    }
+    function onOrientation(ev: DeviceOrientationEvent) {
+      if (ev.alpha === null || ev.beta === null) return;
+      if (gyroAlpha0 === null) gyroAlpha0 = ev.alpha;
+      setGyroOn(true);
+      let dAlpha = ev.alpha - gyroAlpha0;
+      if (dAlpha > 180) dAlpha -= 360;
+      if (dAlpha < -180) dAlpha += 360;
+      gyroYaw = (-dAlpha * Math.PI) / 180;
+      gyroPitch = THREE.MathUtils.clamp(((ev.beta - 90) * Math.PI) / 180, -0.9, 0.9);
     }
     function onPointerLockChange() {
       if (!document.pointerLockElement && !isTouch && roomRef.current?.phase === 'playing' && !leavingRef.current) {
@@ -716,10 +971,11 @@ export default function MultiplayerGame() {
     window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('resize', onResize);
     document.addEventListener('pointerlockchange', onPointerLockChange);
+    if (cameraMode) window.addEventListener('deviceorientation', onOrientation);
     container.addEventListener('contextmenu', onContextMenu);
     onResize();
     function lockPointer() {
-      if (isTouch || document.pointerLockElement === renderer.domElement) return;
+      if (cameraMode || isTouch || document.pointerLockElement === renderer.domElement) return;
       const p = renderer.domElement.requestPointerLock() as unknown as Promise<void> | undefined;
       p?.catch(() => undefined);
     }
@@ -805,6 +1061,12 @@ export default function MultiplayerGame() {
           playerPos.set(x, 0, z);
           yaw = ryaw;
           pitch = 0;
+          baseYaw = ryaw;
+          dragYaw = 0;
+          dragPitch = 0;
+          gyroAlpha0 = null;
+          gyroYaw = 0;
+          gyroPitch = 0;
           ammoByWeapon[weaponId] = weapon().mag;
           reloadingUntil = 0;
           showFeed('RESPAWNED');
@@ -823,6 +1085,12 @@ export default function MultiplayerGame() {
         playerPos.set(x, 0, z);
         yaw = tyaw;
         pitch = 0;
+        baseYaw = tyaw;
+        dragYaw = 0;
+        dragPitch = 0;
+        gyroAlpha0 = null;
+        gyroYaw = 0;
+        gyroPitch = 0;
         dead = false;
         health = 100;
         pushHud();
@@ -830,6 +1098,13 @@ export default function MultiplayerGame() {
       setMove: (x, y) => { joy.x = x; joy.y = y; },
       aim: (dx, dy) => {
         if (pausedLocal) return;
+        if (cameraMode) {
+          dragYaw -= dx * 0.0042 * sensitivityScale();
+          dragPitch = THREE.MathUtils.clamp(
+            dragPitch - dy * 0.0042 * sensitivityScale(), -1.15, 1.15,
+          );
+          return;
+        }
         yaw -= dx * 0.0042 * sensitivityScale();
         pitch -= dy * 0.0042 * sensitivityScale();
         pitch = Math.max(-1.35, Math.min(1.35, pitch));
@@ -875,6 +1150,10 @@ export default function MultiplayerGame() {
       const dt = Math.min(0.05, clock.getDelta());
       elapsed += dt;
       const playing = roomRef.current?.phase === 'playing';
+      if (cameraMode) {
+        yaw = baseYaw + gyroYaw + dragYaw;
+        pitch = THREE.MathUtils.clamp(gyroPitch + dragPitch, -1.2, 1.2);
+      }
 
       if (playing && !pausedLocal && !dead) {
         let ix = joy.x;
@@ -1012,6 +1291,11 @@ export default function MultiplayerGame() {
 
     return () => {
       disposed = true;
+      persistRef.current = {
+        x: playerPos.x, z: playerPos.z, yaw, pitch,
+        health, dead, shield, weaponId, ammo: { ...ammoByWeapon },
+        shots, hits, scoreA, scoreB, timeLeft,
+      };
       cancelAnimationFrame(raf);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -1020,6 +1304,7 @@ export default function MultiplayerGame() {
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('resize', onResize);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
+      window.removeEventListener('deviceorientation', onOrientation);
       container.removeEventListener('contextmenu', onContextMenu);
       audio.dispose();
       scene.traverse((obj) => {
@@ -1034,7 +1319,7 @@ export default function MultiplayerGame() {
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inMatch]);
+  }, [inMatch, viewMode]);
 
   // ---- touch controls ----
   const joyRef = useRef<HTMLDivElement>(null);
@@ -1082,6 +1367,73 @@ export default function MultiplayerGame() {
             Real online rooms with real players — no bots, no fake matches. You are{' '}
             <span className="font-bold text-arena-text">{username}</span>.
           </p>
+
+          <section className="mt-6 border border-arena-cyan/40 bg-arena-panel p-5 sm:p-6" aria-label="Camera mode">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0 max-w-md">
+                <h2 className="text-[11px] font-black tracking-mega text-arena-cyan">
+                  CAMERA MODE {viewMode === 'arena' ? '· NORMAL VIEW SELECTED' : ''}
+                </h2>
+                <p className="mt-2 text-sm leading-relaxed text-arena-muted">
+                  Your camera is your battlefield. Opponents appear around you in your
+                  own room; you appear in theirs — from anywhere. Your camera video is
+                  never sent to other players. No camera? You can still play the same
+                  match in normal view.
+                </p>
+                {camState === 'live' && (
+                  <p className="mt-2 text-xs font-bold tracking-wider text-emerald-400" role="status">
+                    CAMERA ACTIVE — READY
+                  </p>
+                )}
+                {camState === 'requesting' && (
+                  <p className="mt-2 text-xs font-bold tracking-wider text-arena-cyan" role="status">
+                    REQUESTING CAMERA…
+                  </p>
+                )}
+                {camState === 'denied' && (
+                  <p className="mt-2 text-xs font-bold tracking-wider text-arena-warn" role="alert">
+                    {camError} You can retry, or play in normal view.
+                  </p>
+                )}
+              </div>
+              {camState === 'live' ? (
+                <div className="shrink-0">
+                  <video
+                    ref={attachVideo}
+                    className="h-24 w-32 border border-arena-line object-cover"
+                    playsInline
+                    muted
+                    autoPlay
+                  />
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="mt-2 w-full border border-arena-line py-2 text-[11px] font-black tracking-[0.2em] text-arena-muted"
+                  >
+                    STOP CAMERA
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={camState === 'requesting'}
+                  onClick={() => { chooseView('camera'); void startCamera(); }}
+                  className="clip-tag shrink-0 bg-arena-cyan px-6 py-3.5 text-sm font-black tracking-[0.2em] text-black disabled:opacity-50"
+                >
+                  {camState === 'requesting' ? 'OPENING…' : 'ENABLE CAMERA'}
+                </button>
+              )}
+            </div>
+            {viewMode === 'arena' && camState !== 'live' && (
+              <button
+                type="button"
+                onClick={() => chooseView('camera')}
+                className="mt-4 border border-arena-line px-5 py-2.5 text-[11px] font-black tracking-[0.2em]"
+              >
+                USE CAMERA MODE INSTEAD
+              </button>
+            )}
+          </section>
 
           {conn === 'not-configured' && (
             <p className="mt-6 border border-arena-line bg-arena-panel p-5 text-sm text-arena-muted" role="status">
@@ -1220,6 +1572,7 @@ export default function MultiplayerGame() {
                           </span>
                           <span className="text-[10px] font-black tracking-widest text-arena-muted">
                             {p.host ? 'HOST' : p.connected ? 'READY' : 'OFFLINE'}
+                            {p.camera === true ? ' · CAMERA' : p.camera === false ? ' · NO CAMERA' : ''}
                           </span>
                         </li>
                       ))}
@@ -1276,7 +1629,16 @@ export default function MultiplayerGame() {
   const won = results ? results.winner === myTeam : false;
   const draw = results?.winner === 'draw';
   return (
-    <div className="fixed inset-0 overflow-hidden bg-arena-bg text-arena-text select-none" style={{ touchAction: 'none' }}>
+    <div className="fixed inset-0 overflow-hidden bg-black text-arena-text select-none" style={{ touchAction: 'none' }}>
+      {viewMode === 'camera' && (
+        <video
+          ref={attachVideo}
+          className="absolute inset-0 h-full w-full object-cover"
+          playsInline
+          muted
+          autoPlay
+        />
+      )}
       <div ref={containerRef} className="absolute inset-0" />
 
       {isTouch && room?.phase === 'playing' && !paused && (
@@ -1355,7 +1717,8 @@ export default function MultiplayerGame() {
         <div className="border border-arena-line bg-black/55 px-4 py-2 text-center">
           <p className={`text-2xl font-black leading-none ${hud.timeLeft <= 30 ? 'text-arena-warn' : ''}`}>{timeText}</p>
           <p className="mt-1 text-[9px] font-bold tracking-mega text-arena-muted">
-            {room?.teamSize} VS {room?.teamSize} · ROOM {room?.code}
+            {room?.teamSize} VS {room?.teamSize} · {connectedCount} CONNECTED ·{' '}
+            {viewMode === 'camera' ? 'CAMERA MODE' : 'NORMAL VIEW'}
           </p>
         </div>
         <div className="flex items-start gap-2">
@@ -1382,9 +1745,16 @@ export default function MultiplayerGame() {
           CONNECTION LOST — RECONNECTING… {connectSecs}s
         </p>
       )}
-      {portrait && isTouch && room?.phase === 'playing' && (
+      {portrait && isTouch && viewMode === 'arena' && room?.phase === 'playing' && (
         <p className="pointer-events-none absolute inset-x-0 top-24 z-30 text-center text-[10px] font-bold tracking-mega text-arena-cyan">
           ROTATE PHONE FOR BEST VIEW
+        </p>
+      )}
+      {viewMode === 'camera' && room?.phase === 'playing' && (
+        <p className="pointer-events-none absolute inset-x-0 top-24 z-30 text-center text-[10px] font-bold tracking-mega text-arena-cyan">
+          {isTouch
+            ? gyroOn ? 'TURN PHONE TO AIM · DRAG TO FINE-TUNE · JOYSTICK TO MOVE' : 'DRAG TO AIM · JOYSTICK TO MOVE'
+            : 'DRAG MOUSE TO AIM · WASD TO MOVE · HOLD SPACE OR FIRE TO SHOOT'}
         </p>
       )}
 
@@ -1452,7 +1822,10 @@ export default function MultiplayerGame() {
       </div>
       <div
         className="pointer-events-none absolute bottom-0 right-0 z-30 px-4 text-right"
-        style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))', marginBottom: isTouch ? '7.5rem' : 0 }}
+        style={{
+          paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+          marginBottom: isTouch || viewMode === 'camera' ? '7.5rem' : 0,
+        }}
       >
         <p className="text-[9px] font-bold tracking-mega text-arena-muted">
           {hud.reloading ? 'RELOADING…' : hud.weapon}
@@ -1463,8 +1836,9 @@ export default function MultiplayerGame() {
       </div>
 
       {/* mobile controls */}
-      {isTouch && room?.phase === 'playing' && !paused && (
+      {(isTouch || viewMode === 'camera') && room?.phase === 'playing' && !paused && (
         <>
+          {isTouch && (
           <div
             ref={joyRef}
             className="absolute bottom-6 left-5 z-40 h-32 w-32 rounded-full border border-arena-line bg-black/40"
@@ -1493,6 +1867,7 @@ export default function MultiplayerGame() {
               style={{ transform: `translate(calc(-50% + ${joyKnob.x}px), calc(-50% + ${joyKnob.y}px))` }}
             />
           </div>
+          )}
           <div className="absolute bottom-6 right-5 z-40 flex items-end gap-3" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>
             <div className="flex flex-col gap-3">
               <button
@@ -1547,6 +1922,110 @@ export default function MultiplayerGame() {
         </>
       )}
 
+      {/* camera-session setup: honest states, no fake scanning claims */}
+      {room?.phase === 'initializing' && (
+        <div className="pointer-events-none absolute inset-0 z-50 grid place-items-center bg-black/45 px-5">
+          <div className="pointer-events-auto w-full max-w-sm border border-arena-line bg-arena-panel/95 p-6 text-center">
+            <h2 className="text-2xl font-black tracking-wide">INITIALIZING CAMERA</h2>
+            <p className="mt-2 text-sm leading-relaxed text-arena-muted">
+              {viewMode === 'arena'
+                ? 'Normal view selected — no camera needed.'
+                : camState === 'live'
+                  ? 'Camera active. Opponents will appear around you in your own room.'
+                  : camState === 'denied'
+                    ? camError
+                    : 'Requesting your rear camera…'}
+            </p>
+            <div className="mt-4 space-y-1.5 text-left">
+              {room.players.map((p) => (
+                <p key={p.id} className="flex items-center justify-between border border-arena-line bg-black/25 px-3 py-2 text-xs font-bold tracking-wider">
+                  <span>
+                    <span style={{ color: TEAM_CSS[p.team] }}>●</span> {p.callsign}
+                    {p.id === myId ? ' (YOU)' : ''}
+                  </span>
+                  <span className={p.ready ? 'text-emerald-400' : 'text-arena-muted'}>
+                    {!p.connected ? 'OFFLINE' : p.ready ? (p.camera ? 'READY · CAMERA' : 'READY · NORMAL VIEW') : 'SETTING UP…'}
+                  </span>
+                </p>
+              ))}
+            </div>
+            <p className="mt-4 text-xs font-bold tracking-wider text-arena-cyan" role="status">
+              {room.players.find((p) => p.id === myId)?.ready
+                ? `READY FOR COMBAT — WAITING FOR PLAYERS (${readyCount}/${connectedCount})`
+                : `MATCH STARTS WHEN EVERYONE IS READY — AUTO-START IN ${initSecs}s`}
+            </p>
+            {viewMode === 'camera' && camState === 'denied' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void startCamera()}
+                  className="clip-tag mt-5 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black"
+                >
+                  ENABLE CAMERA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => chooseView('arena')}
+                  className="mt-3 w-full bg-arena-warn py-3.5 text-sm font-black tracking-[0.25em] text-black"
+                >
+                  PLAY WITHOUT CAMERA
+                </button>
+              </>
+            )}
+            {viewMode === 'camera' && camState !== 'denied' && (
+              <button
+                type="button"
+                onClick={() => chooseView('arena')}
+                className="mt-5 w-full border border-arena-line py-3 text-[12px] font-black tracking-[0.2em] text-arena-muted"
+              >
+                USE NORMAL VIEW INSTEAD
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => leaveRoom('play')}
+              className="mt-3 w-full border border-arena-line py-3 text-[12px] font-black tracking-[0.2em] text-arena-muted"
+            >
+              LEAVE ROOM
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* camera denied mid-match (e.g. late join): same match, normal view */}
+      {room?.phase === 'playing' && viewMode === 'camera' && camState === 'denied' && (
+        <div className="absolute inset-0 z-50 grid place-items-center bg-black/55 px-5">
+          <div className="w-full max-w-sm border border-arena-line bg-arena-panel/95 p-6 text-center">
+            <h2 className="text-2xl font-black tracking-wide">CAMERA UNAVAILABLE</h2>
+            <p className="mt-2 text-sm leading-relaxed text-arena-muted">
+              {camError} The match is running — jump in with the normal view, or
+              enable the camera to fight in your own room.
+            </p>
+            <button
+              type="button"
+              onClick={() => void startCamera()}
+              className="clip-tag mt-5 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black"
+            >
+              ENABLE CAMERA
+            </button>
+            <button
+              type="button"
+              onClick={() => chooseView('arena')}
+              className="mt-3 w-full bg-arena-warn py-3.5 text-sm font-black tracking-[0.25em] text-black"
+            >
+              PLAY WITHOUT CAMERA
+            </button>
+            <button
+              type="button"
+              onClick={() => leaveRoom('home')}
+              className="mt-3 w-full border border-arena-line py-3 text-[12px] font-black tracking-[0.2em] text-arena-muted"
+            >
+              LEAVE MATCH
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* pause / menu overlay — the match keeps running online */}
       {paused && room?.phase === 'playing' && (
         <div className="absolute inset-0 z-50 grid place-items-center bg-black/65 px-5">
@@ -1561,6 +2040,18 @@ export default function MultiplayerGame() {
               className="clip-tag mt-6 w-full bg-arena-cyan py-4 text-sm font-black tracking-[0.25em] text-black"
             >
               {isTouch ? 'BACK TO MATCH' : 'CLICK TO AIM AGAIN'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next: ViewMode = viewMode === 'camera' ? 'arena' : 'camera';
+                chooseView(next);
+                if (next === 'camera') void startCamera();
+                setPaused(false);
+              }}
+              className="mt-3 w-full border border-arena-line py-3 text-[12px] font-black tracking-[0.2em]"
+            >
+              {viewMode === 'camera' ? 'SWITCH TO NORMAL VIEW' : 'SWITCH TO CAMERA VIEW'}
             </button>
             <button
               type="button"
